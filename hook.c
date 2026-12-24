@@ -113,6 +113,121 @@ static uint64_t now_us(void) {
 static uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 static uint64_t rd64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
 
+/* ---- In-frame NV12 3D stereo AR HUD + minimal 5x7 font (draws on BOTH eyes!) ---- */
+static void nv12_rect(uint8_t *va, uint32_t st, uint32_t uvs, uint32_t uvo,
+                      int max_w, int max_h, int x0, int y0, int x1, int y1,
+                      uint8_t Y, uint8_t U, uint8_t V) {
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > max_w) x1 = max_w;
+    if (y1 > max_h) y1 = max_h;
+    if (x0 >= x1 || y0 >= y1) return;
+    for (int y = y0; y < y1; y++)
+        memset(va + (size_t)y * st + x0, Y, (size_t)(x1 - x0));
+    int ux0 = x0 & ~1, ux1 = (x1 + 1) & ~1;
+    if (ux1 > max_w) ux1 = max_w & ~1;
+    for (int y = y0 / 2; y < (y1 + 1) / 2; y++) {
+        uint8_t *row = va + uvo + (size_t)y * uvs;
+        for (int x = ux0; x < ux1; x += 2) { row[x] = U; row[x + 1] = V; }
+    }
+}
+
+static void nv12_box(uint8_t *va, uint32_t st, uint32_t uvs, uint32_t uvo,
+                     int mw, int mh, int x0, int y0, int x1, int y1, int th,
+                     uint8_t Y, uint8_t U, uint8_t V) {
+    nv12_rect(va, st, uvs, uvo, mw, mh, x0, y0, x1, y0 + th, Y, U, V);
+    nv12_rect(va, st, uvs, uvo, mw, mh, x0, y1 - th, x1, y1, Y, U, V);
+    nv12_rect(va, st, uvs, uvo, mw, mh, x0, y0, x0 + th, y1, Y, U, V);
+    nv12_rect(va, st, uvs, uvo, mw, mh, x1 - th, y0, x1, y1, Y, U, V);
+}
+
+/* Compact 5x7 bitmap glyphs for digits, uppercase letters, and HUD symbols */
+static const uint8_t *glyph5x7(char ch) {
+    static const struct { char c; uint8_t b[7]; } F[] = {
+        {'0',{14,17,19,21,25,17,14}}, {'1',{4,12,4,4,4,4,14}}, {'2',{14,17,1,6,8,16,31}},
+        {'3',{30,1,1,14,1,1,30}},     {'4',{2,6,10,18,31,2,2}}, {'5',{31,16,30,1,1,17,14}},
+        {'6',{14,16,30,17,17,17,14}}, {'7',{31,1,2,4,8,8,8}},   {'8',{14,17,17,14,17,17,14}},
+        {'9',{14,17,17,15,1,1,14}},   {':',{0,4,4,0,4,4,0}},    {'|',{4,4,4,4,4,4,4}},
+        {'%',{25,26,2,4,8,11,19}},    {'.',{0,0,0,0,0,12,12}},  {'/',{1,2,2,4,8,8,16}},
+        {'-',{0,0,0,31,0,0,0}},       {'A',{14,17,17,31,17,17,17}}, {'C',{14,17,16,16,16,17,14}},
+        {'D',{30,17,17,17,17,17,30}}, {'E',{31,16,16,30,16,16,31}}, {'F',{31,16,16,30,16,16,16}},
+        {'G',{14,17,16,23,17,17,15}}, {'H',{17,17,17,31,17,17,17}}, {'I',{14,4,4,4,4,4,14}},
+        {'K',{17,18,20,24,20,18,17}}, {'L',{16,16,16,16,16,16,31}}, {'M',{17,27,21,17,17,17,17}},
+        {'N',{17,25,21,19,17,17,17}}, {'O',{14,17,17,17,17,17,14}}, {'P',{30,17,17,30,16,16,16}},
+        {'R',{30,17,17,30,20,18,17}}, {'S',{15,16,16,14,1,1,30}},   {'T',{31,4,4,4,4,4,4}},
+        {'U',{17,17,17,17,17,17,14}}, {'V',{17,17,17,17,17,10,4}},  {'W',{17,17,17,21,21,27,17}},
+        {'X',{17,17,10,4,10,17,17}},  {'Y',{17,17,10,4,4,4,4}},     {'Z',{31,1,2,4,8,16,31}},
+    };
+    if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
+    for (size_t i = 0; i < sizeof F / sizeof F[0]; i++)
+        if (F[i].c == ch) return F[i].b;
+    return NULL;
+}
+
+static void nv12_text(uint8_t *va, uint32_t st, uint32_t uvs, uint32_t uvo,
+                      int mw, int mh, int x0, int y0, int scale, const char *txt) {
+    for (const char *p = txt; *p; p++, x0 += 6 * scale) {
+        const uint8_t *g = glyph5x7(*p);
+        if (!g) continue;
+        for (int r = 0; r < 7; r++) {
+            for (int c = 0; c < 5; c++) {
+                if (g[r] & (1u << (4 - c)))
+                    nv12_rect(va, st, uvs, uvo, mw, mh,
+                              x0 + c * scale, y0 + r * scale,
+                              x0 + (c + 1) * scale, y0 + (r + 1) * scale,
+                              240, 128, 128);
+            }
+        }
+    }
+}
+
+static void draw_stereo_hud_nv12(uint8_t *va, uint32_t w, uint32_t h,
+                                 uint32_t st, uint32_t uvs, uint32_t uvo, uint32_t eye) {
+    if (!g_ctrl || !__atomic_load_n(&g_ctrl->hud_active, __ATOMIC_ACQUIRE)) return;
+    uint16_t gw = g_ctrl->hud_gw;
+    uint16_t gh = g_ctrl->hud_gh;
+    uint8_t pct = g_ctrl->hud_pct;
+    if (!gw || !gh || (uint32_t)gw * gh > STEREO_HUD_N) return;
+
+    /* Active wide-FOV display area is 928x720 (left-aligned inside 1280x720 frame) */
+    int aw = (w >= 928u) ? 928 : (int)w;
+    int ah = (int)h;
+
+    for (uint16_t r = 0; r < gh; r++) {
+        int y0 = (r * ah) / gh;
+        int y1 = ((r + 1) * ah) / gh;
+        for (uint16_t c = 0; c < gw; c++) {
+            uint32_t idx = (uint32_t)r * gw + c;
+            uint8_t v = g_ctrl->hud_cells[idx];
+            if (v == 0) continue;
+            /* Shift Right eye horizontally by -disp_px for TRUE 3D stereo depth! */
+            int dx = (eye == 1u) ? -(int)g_ctrl->hud_disp[idx] : 0;
+            int x0 = (c * aw) / gw + dx;
+            int x1 = ((c + 1) * aw) / gw + dx;
+            if (v == 1)
+                nv12_box(va, st, uvs, uvo, aw, ah, x0 + 1, y0 + 1, x1 - 1, y1 - 1, 2, 82, 90, 240);  /* Red */
+            else if (v == 2)
+                nv12_box(va, st, uvs, uvo, aw, ah, x0 + 2, y0 + 2, x1 - 2, y1 - 2, 1, 210, 16, 146); /* Yellow */
+        }
+    }
+
+    /* Floating stats pill + coverage bar at ~2.5 m stereo depth (-24 px in Right eye) */
+    int fdx = (eye == 1u) ? -24 : 0;
+    int px0 = 140 + fdx, px1 = aw - 140 + fdx;
+    nv12_rect(va, st, uvs, uvo, aw, ah, px0, 14, px1, 56, 24, 128, 128);
+    nv12_box(va, st, uvs, uvo, aw, ah, px0, 14, px1, 56, 1, 180, 128, 128);
+    /* Green progress bar */
+    int bx0 = px0 + 10, bx1 = px1 - 10;
+    int fw = ((bx1 - bx0) * (pct > 100 ? 100 : pct)) / 100;
+    nv12_rect(va, st, uvs, uvo, aw, ah, bx0, 44, bx1, 51, 50, 128, 128);
+    if (fw > 0) nv12_rect(va, st, uvs, uvo, aw, ah, bx0, 44, bx0 + fw, 51, 160, 54, 34); /* Green */
+    /* Floating stats text (2x = 10x14 px) */
+    char txt[60];
+    memcpy(txt, g_ctrl->hud_text, sizeof txt);
+    txt[59] = '\0';
+    nv12_text(va, st, uvs, uvo, aw, ah, bx0 + 4, 22, 2, txt);
+}
+
 static int write_all(int fd, const void *buf, size_t n) {
     const uint8_t *p = (const uint8_t *)buf;
     while (n > 0) {
@@ -324,7 +439,8 @@ static int hook_push(void *h, uint8_t plane, void *frame_ptr) {
         g_next_fb_ts = (g_next_fb_ts + period > fts + 8000ULL) ? (g_next_fb_ts + period) : (fts + period);
         take = true;
     }
-    if (!take) {
+    bool hud_on = g_ctrl && __atomic_load_n(&g_ctrl->hud_active, __ATOMIC_ACQUIRE) != 0;
+    if (!take && !hud_on) {
         pthread_mutex_unlock(&g_mu);
         return real_push(h, plane, frame_ptr);
     }
@@ -334,38 +450,42 @@ static int hook_push(void *h, uint8_t plane, void *frame_ptr) {
     uint32_t luma_only = g_ctrl ? (__atomic_load_n(&g_ctrl->luma_only, __ATOMIC_RELAXED) ? 1u : 0u) : 0u;
     pthread_mutex_unlock(&g_mu);
 
-    uint32_t ow = (w / s) & ~1u;
-    uint32_t oh = (h_px / s) & ~1u;
-    size_t pix_len = luma_only ? ((size_t)ow * oh) : ((size_t)ow * oh * 3u / 2u);
-    uint8_t *out = (uint8_t *)malloc(pix_len);
-    if (out) {
-        uint8_t *va = NULL;
-        if (hal_mem_map(mh, (void **)&va) == 0 && va) {
-            uint8_t row[DIM_MAX];
-            uint8_t *d = out;
-            for (uint32_t y = 0; y < oh; y++, d += ow) {
-                if (s == 1) { memcpy(d, va + (size_t)y * st, ow); continue; }
-                memcpy(row, va + (size_t)y * s * st, w);
-                for (uint32_t x = 0; x < ow; x++) d[x] = row[x * s];
-            }
-            if (!luma_only) {
-                for (uint32_t y = 0; y < oh / 2; y++, d += ow) {
-                    if (s == 1) { memcpy(d, va + uvo + (size_t)y * uvs, ow); continue; }
-                    memcpy(row, va + uvo + (size_t)y * s * uvs, w);
-                    for (uint32_t x = 0; x < ow; x += 2) memcpy(d + x, row + (size_t)x * s, 2);
+    uint8_t *va = NULL;
+    if (hal_mem_map(mh, (void **)&va) == 0 && va) {
+        /* 1. Copy CLEAN raw frame first (never contaminate saved 3DGS frames with HUD!) */
+        if (take) {
+            uint32_t ow = (w / s) & ~1u;
+            uint32_t oh = (h_px / s) & ~1u;
+            size_t pix_len = luma_only ? ((size_t)ow * oh) : ((size_t)ow * oh * 3u / 2u);
+            uint8_t *out = (uint8_t *)malloc(pix_len);
+            if (out) {
+                uint8_t row[DIM_MAX];
+                uint8_t *d = out;
+                for (uint32_t y = 0; y < oh; y++, d += ow) {
+                    if (s == 1) { memcpy(d, va + (size_t)y * st, ow); continue; }
+                    memcpy(row, va + (size_t)y * s * st, w);
+                    for (uint32_t x = 0; x < ow; x++) d[x] = row[x * s];
                 }
+                if (!luma_only) {
+                    for (uint32_t y = 0; y < oh / 2; y++, d += ow) {
+                        if (s == 1) { memcpy(d, va + uvo + (size_t)y * uvs, ow); continue; }
+                        memcpy(row, va + uvo + (size_t)y * s * uvs, w);
+                        for (uint32_t x = 0; x < ow; x += 2) memcpy(d + x, row + (size_t)x * s, 2);
+                    }
+                }
+                stereo_ipc_hdr_t ih = {
+                    .t_us = t, .fb_ts = fts, .eye = eye, .w = ow, .h = oh,
+                    .fmt = luma_only ? STEREO_FMT_Y8 : STEREO_FMT_NV12,
+                    .data_len = (uint32_t)pix_len,
+                };
+                enqueue_frame(&ih, out);
             }
-            hal_mem_unmap(mh);
-
-            stereo_ipc_hdr_t ih = {
-                .t_us = t, .fb_ts = fts, .eye = eye, .w = ow, .h = oh,
-                .fmt = luma_only ? STEREO_FMT_Y8 : STEREO_FMT_NV12,
-                .data_len = (uint32_t)pix_len,
-            };
-            enqueue_frame(&ih, out);
-        } else {
-            free(out);
         }
+        /* 2. Draw 3D stereo AR HUD directly onto BOTH eyes' NV12 display frame! */
+        if (hud_on)
+            draw_stereo_hud_nv12(va, w, h_px, st, uvs, uvo, eye);
+
+        hal_mem_unmap(mh);
     }
     return real_push(h, plane, frame_ptr);
 }

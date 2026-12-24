@@ -23,7 +23,6 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-#include "hud.h"
 #include "inject.h"
 #include "stereo_wire.h"
 #include "tg_hub.h"
@@ -299,9 +298,9 @@ int main(void) {
                 set_capture(1, scale, fps, flags & STEREO_FLAG_LUMA_ONLY);
                 write_status("green", "Streaming", scale == 1 ? "1280x720 stereo + 100Hz IMU" : "640x360 stereo + 100Hz IMU");
 
-                /* Receive HUDS overlay updates or QUIT until client disconnects */
+                /* Receive HUDS 3D stereo overlay updates or QUIT until client disconnects */
                 uint8_t qh[8];
-                uint8_t hud_buf[STEREO_HUDS_HEAD + STEREO_HUDS_MAX];
+                uint8_t hud_buf[STEREO_HUDS_HEAD + STEREO_HUD_N * 2u];
                 while (!g_stop && recv_all(c, qh, 8) == 0) {
                     uint32_t rlen = get_be32(qh);
                     uint32_t blen = (rlen >= 4u) ? (rlen - 4u) : 0u;
@@ -311,10 +310,18 @@ int main(void) {
                         uint16_t gw = (uint16_t)((hud_buf[0] << 8) | hud_buf[1]);
                         uint16_t gh = (uint16_t)((hud_buf[2] << 8) | hud_buf[3]);
                         uint8_t pct = hud_buf[4];
-                        if ((uint32_t)gw * gh == blen - STEREO_HUDS_HEAD)
-                            (void)stereo_hud_draw(gw, gh, pct, hud_buf + STEREO_HUDS_HEAD);
+                        uint32_t n = (uint32_t)gw * gh;
+                        if (n > 0 && n <= STEREO_HUD_N && blen == STEREO_HUDS_HEAD + n * 2u && g_ctrl) {
+                            g_ctrl->hud_gw = gw;
+                            g_ctrl->hud_gh = gh;
+                            g_ctrl->hud_pct = pct;
+                            memcpy(g_ctrl->hud_text, hud_buf + 8, 60);
+                            g_ctrl->hud_text[59] = '\0';
+                            memcpy(g_ctrl->hud_cells, hud_buf + STEREO_HUDS_HEAD, n);
+                            memcpy(g_ctrl->hud_disp, hud_buf + STEREO_HUDS_HEAD + n, n);
+                            __atomic_store_n(&g_ctrl->hud_active, 1u, __ATOMIC_RELEASE);
+                        }
                     } else if (blen > 0) {
-                        /* Skip unknown record body cleanly */
                         uint8_t skip[256];
                         while (blen > 0) {
                             uint32_t chunk = blen > sizeof skip ? (uint32_t)sizeof skip : blen;
@@ -325,7 +332,7 @@ int main(void) {
                     }
                 }
 
-                stereo_hud_close();
+                if (g_ctrl) __atomic_store_n(&g_ctrl->hud_active, 0u, __ATOMIC_RELEASE);
                 set_capture(0, scale, fps, 0);
                 pthread_mutex_lock(&g_tx_mu);
                 g_client_fd = -1;
@@ -336,7 +343,7 @@ int main(void) {
         close(c);
     }
 
-    stereo_hud_close();
+    if (g_ctrl) __atomic_store_n(&g_ctrl->hud_active, 0u, __ATOMIC_RELEASE);
     set_capture(0, 2, 10, 0);
     shutdown(tcp_srv, SHUT_RDWR);
     shutdown(ipc_srv, SHUT_RDWR);
