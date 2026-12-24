@@ -1,0 +1,497 @@
+/*
+ * hook.c — stereo_cam preload / injected hook inside dji_media_server.
+ *
+ * Hooks dji::DisplaySink (libOmxLiveDispSink.so) in 3D Real View (PiP off) to capture
+ * Left + Right eye NV12/Y8 frames (1280x720 native, or 2x decimated 640x360) with
+ * CLOCK_MONOTONIC + hardware FB_TS timestamps, forwarding them over a local Unix socket
+ * to bin/stereo_cam.
+ *
+ * Zero overhead when no PC client is connected (single atomic check in hook_push).
+ * Does NOT touch dji_camera3 or any flash partition.
+ *
+ * Based on tinkerglass-mod-realview-wide (display.c) and mods/screencast (drone.c).
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <dlfcn.h>
+#include <elf.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <link.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "stereo_wire.h"
+#include "tg.h"
+
+TG_MOD("stereo_cam");
+
+#define SINK_LIB          "libOmxLiveDispSink.so"
+#define SINK_HANDLE_AT    0x250
+#define SINK_PLANE_AT     0x259
+#define SINK_SMOOTHER_AT  0x5c0
+#define PLANE_TYPE_VIDEO  1
+
+/* duss_frame_buffer offsets (verified in screencast/drone.c & realview_wide/display.c) */
+#define FB_MEM_HANDLE 0x20
+#define FB_FORMAT     0x28
+#define FB_TS         0x30
+#define FB_W          0x38
+#define FB_H          0x3c
+#define FB_STRIDE     0x40
+#define FB_UV_STRIDE  0x5c
+#define FB_UV_OFF     0x60
+#define FMT_NV12      2u
+#define DIM_MAX       1920u
+
+typedef int (*acquire_fn)(void *h, int type, uint8_t *plane);
+typedef int (*release_fn)(void *h, uint8_t plane);
+typedef int (*push_fn)(void *h, uint8_t plane, void *frame);
+typedef int (*mem_map_fn)(uint64_t handle, void **va);
+typedef int (*mem_unmap_fn)(uint64_t handle);
+
+static acquire_fn   real_acquire;
+static release_fn   real_release;
+static push_fn      real_push;
+static mem_map_fn   hal_mem_map;
+static mem_unmap_fn hal_mem_unmap;
+
+#define N_PLANES 6
+static struct {
+    bool used;
+    const uint8_t *sink; /* NULL if auto-discovered in hook_push */
+    void *h;
+    uint8_t plane;
+    bool drone;
+    uint32_t eye; /* 0 = first Real View video plane (L), 1 = second (R) */
+    uint64_t next_us;
+} g_planes[N_PLANES];
+
+#define Q_CAP 4
+typedef struct {
+    stereo_ipc_hdr_t ih;
+    uint8_t *data;
+} q_item_t;
+
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_q_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_q_cv = PTHREAD_COND_INITIALIZER;
+static q_item_t g_q[Q_CAP];
+static int g_q_head, g_q_count;
+static int g_tx_started;
+
+static int g_armed;
+static stereo_ctrl_t *g_ctrl;
+static uint64_t g_next_fb_ts; /* next hardware fb_ts target (shared by both eyes) */
+static uint64_t g_cur_fb_ts;  /* hardware fb_ts of the currently selected shutter pair */
+static uint32_t g_cur_mask;   /* bit 0 = eye 0 sent, bit 1 = eye 1 sent */
+static char g_sock_path[256];
+static int g_sock = -1;
+
+static int is_active(void) {
+    return g_ctrl && __atomic_load_n(&g_ctrl->active, __ATOMIC_ACQUIRE) != 0;
+}
+
+static uint64_t now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000L);
+}
+
+static uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static uint64_t rd64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+
+static int write_all(int fd, const void *buf, size_t n) {
+    const uint8_t *p = (const uint8_t *)buf;
+    while (n > 0) {
+        ssize_t w = send(fd, p, n, MSG_NOSIGNAL);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        p += (size_t)w;
+        n -= (size_t)w;
+    }
+    return 0;
+}
+
+static int ensure_sock_tx(void) {
+    if (g_sock >= 0) return g_sock;
+    char spath[256];
+    pthread_mutex_lock(&g_mu);
+    snprintf(spath, sizeof spath, "%s", g_sock_path);
+    pthread_mutex_unlock(&g_mu);
+    if (!spath[0]) return -1;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    snprintf(sa.sun_path, sizeof sa.sun_path, "%s", spath);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof sa) < 0) {
+        close(fd);
+        return -1;
+    }
+    g_sock = fd;
+    return fd;
+}
+
+static void close_sock_tx(void) {
+    if (g_sock >= 0) { close(g_sock); g_sock = -1; }
+}
+
+static void ensure_got_chained(void);
+
+/* Dedicated sender thread: never blocks DisplaySink's push_frame thread.
+ * Also self-heals GOT hooks if another mod (e.g. realview_wide) overwrote them after us. */
+static void *tx_thread(void *arg) {
+    (void)arg;
+    for (;;) {
+        q_item_t item;
+        pthread_mutex_lock(&g_q_mu);
+        while (g_q_count == 0) {
+            if (!is_active()) {
+                close_sock_tx();
+                struct timespec ts;
+                clock_gettime(CLOCK_REALTIME, &ts);
+                ts.tv_nsec += 250000000L;
+                if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+                pthread_cond_timedwait(&g_q_cv, &g_q_mu, &ts);
+            } else {
+                struct timespec ts;
+                clock_gettime(CLOCK_REALTIME, &ts);
+                ts.tv_nsec += 250000000L;
+                if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+                pthread_cond_timedwait(&g_q_cv, &g_q_mu, &ts);
+                if (g_q_count == 0) {
+                    pthread_mutex_unlock(&g_q_mu);
+                    ensure_got_chained();
+                    pthread_mutex_lock(&g_q_mu);
+                }
+            }
+        }
+        item = g_q[g_q_head];
+        g_q_head = (g_q_head + 1) % Q_CAP;
+        g_q_count--;
+        pthread_mutex_unlock(&g_q_mu);
+
+        if (is_active() && item.data) {
+            int fd = ensure_sock_tx();
+            if (fd >= 0) {
+                if (write_all(fd, &item.ih, sizeof item.ih) < 0 ||
+                    write_all(fd, item.data, item.ih.data_len) < 0)
+                    close_sock_tx();
+            }
+        }
+        free(item.data);
+    }
+    return NULL;
+}
+
+static void enqueue_frame(const stereo_ipc_hdr_t *ih, uint8_t *data) {
+    pthread_mutex_lock(&g_q_mu);
+    if (g_q_count == Q_CAP) {
+        /* Drop oldest so DisplaySink never stalls if PC/USB is slower */
+        free(g_q[g_q_head].data);
+        g_q_head = (g_q_head + 1) % Q_CAP;
+        g_q_count--;
+    }
+    int tail = (g_q_head + g_q_count) % Q_CAP;
+    g_q[tail].ih = *ih;
+    g_q[tail].data = data;
+    g_q_count++;
+    pthread_cond_signal(&g_q_cv);
+    pthread_mutex_unlock(&g_q_mu);
+}
+
+static int hook_acquire(void *h, int type, uint8_t *plane) {
+    int r = real_acquire(h, type, plane);
+    if (r != 0 || type != PLANE_TYPE_VIDEO) return r;
+    const uint8_t *sink = plane - SINK_PLANE_AT;
+    if (*(void *const *)(sink + SINK_HANDLE_AT) != h) return r;
+
+    pthread_mutex_lock(&g_mu);
+    uint32_t eye = 0;
+    for (int i = 0; i < N_PLANES; i++)
+        if (g_planes[i].used && !g_planes[i].drone) eye++;
+    for (int i = 0; i < N_PLANES; i++) {
+        if (!g_planes[i].used) {
+            g_planes[i].used = true;
+            g_planes[i].sink = sink;
+            g_planes[i].h = h;
+            g_planes[i].plane = *plane;
+            g_planes[i].drone = (*(void *const *)(sink + SINK_SMOOTHER_AT) != NULL);
+            g_planes[i].eye = eye & 1u;
+            g_planes[i].next_us = 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_mu);
+    return r;
+}
+
+static int hook_release(void *h, uint8_t plane) {
+    pthread_mutex_lock(&g_mu);
+    for (int i = 0; i < N_PLANES; i++)
+        if (g_planes[i].used && g_planes[i].h == h && g_planes[i].plane == plane)
+            memset(&g_planes[i], 0, sizeof g_planes[i]);
+    pthread_mutex_unlock(&g_mu);
+    return real_release(h, plane);
+}
+
+static int hook_push(void *h, uint8_t plane, void *frame_ptr) {
+    if (!is_active() || !frame_ptr)
+        return real_push(h, plane, frame_ptr);
+
+    const uint8_t *fb = (const uint8_t *)frame_ptr;
+    uint32_t fmt = rd32(fb + FB_FORMAT);
+    uint32_t w   = rd32(fb + FB_W);
+    uint32_t h_px = rd32(fb + FB_H);
+    uint32_t st  = rd32(fb + FB_STRIDE);
+    uint32_t uvs = rd32(fb + FB_UV_STRIDE);
+    uint32_t uvo = rd32(fb + FB_UV_OFF);
+    uint64_t mh  = rd64(fb + FB_MEM_HANDLE);
+    uint64_t fts = rd64(fb + FB_TS);
+
+    if (fmt != FMT_NV12 || w < 64 || h_px < 64 || w > DIM_MAX || h_px > DIM_MAX || st < w || uvo < (uint64_t)st * h_px)
+        return real_push(h, plane, frame_ptr);
+
+    pthread_mutex_lock(&g_mu);
+    int slot = -1;
+    for (int i = 0; i < N_PLANES; i++) {
+        if (g_planes[i].used && g_planes[i].h == h && g_planes[i].plane == plane) {
+            if (g_planes[i].sink && *(void *const *)(g_planes[i].sink + SINK_SMOOTHER_AT))
+                g_planes[i].drone = true;
+            if (!g_planes[i].drone) slot = i;
+            break;
+        }
+    }
+    /* Auto-register already-open Real View planes when hook was injected mid-session */
+    if (slot < 0 && w == 1280u && h_px == 720u) {
+        uint32_t eye = 0;
+        for (int i = 0; i < N_PLANES; i++)
+            if (g_planes[i].used && !g_planes[i].drone) eye++;
+        for (int i = 0; i < N_PLANES; i++) {
+            if (!g_planes[i].used) {
+                g_planes[i].used = true;
+                g_planes[i].sink = NULL;
+                g_planes[i].h = h;
+                g_planes[i].plane = plane;
+                g_planes[i].drone = false;
+                g_planes[i].eye = eye & 1u;
+                g_planes[i].next_us = 0;
+                slot = i;
+                break;
+            }
+        }
+    }
+    if (slot < 0 || !hal_mem_map || !hal_mem_unmap) {
+        pthread_mutex_unlock(&g_mu);
+        return real_push(h, plane, frame_ptr);
+    }
+
+    uint64_t t = now_us();
+    uint32_t fps = g_ctrl ? __atomic_load_n(&g_ctrl->fps, __ATOMIC_RELAXED) : 10u;
+    if (fps < 1u || fps > 30u) fps = 10u;
+    uint64_t period = 1000000ULL / fps;
+    uint32_t eye = g_planes[slot].eye;
+    uint32_t bit = 1u << (eye & 1u);
+
+    /* Symmetric hardware-shutter sync on fb_ts: whichever eye arrives first starts the pair,
+     * and the other eye matches within +/-4 ms of g_cur_fb_ts (0-17 us real skew). */
+    bool take = false;
+    uint64_t diff = (fts >= g_cur_fb_ts) ? (fts - g_cur_fb_ts) : (g_cur_fb_ts - fts);
+    if (g_cur_fb_ts != 0 && diff <= 4000ULL && !(g_cur_mask & bit)) {
+        g_cur_mask |= bit;
+        take = true;
+    } else if (fts >= g_next_fb_ts || (g_next_fb_ts > fts && g_next_fb_ts - fts > 2000000ULL)) {
+        g_cur_fb_ts = fts;
+        g_cur_mask = bit;
+        g_next_fb_ts = (g_next_fb_ts + period > fts + 8000ULL) ? (g_next_fb_ts + period) : (fts + period);
+        take = true;
+    }
+    if (!take) {
+        pthread_mutex_unlock(&g_mu);
+        return real_push(h, plane, frame_ptr);
+    }
+
+    uint32_t sc = g_ctrl ? __atomic_load_n(&g_ctrl->scale, __ATOMIC_RELAXED) : 2u;
+    uint32_t s = (sc == 1u) ? 1u : 2u;
+    uint32_t luma_only = g_ctrl ? (__atomic_load_n(&g_ctrl->luma_only, __ATOMIC_RELAXED) ? 1u : 0u) : 0u;
+    pthread_mutex_unlock(&g_mu);
+
+    uint32_t ow = (w / s) & ~1u;
+    uint32_t oh = (h_px / s) & ~1u;
+    size_t pix_len = luma_only ? ((size_t)ow * oh) : ((size_t)ow * oh * 3u / 2u);
+    uint8_t *out = (uint8_t *)malloc(pix_len);
+    if (out) {
+        uint8_t *va = NULL;
+        if (hal_mem_map(mh, (void **)&va) == 0 && va) {
+            uint8_t row[DIM_MAX];
+            uint8_t *d = out;
+            for (uint32_t y = 0; y < oh; y++, d += ow) {
+                if (s == 1) { memcpy(d, va + (size_t)y * st, ow); continue; }
+                memcpy(row, va + (size_t)y * s * st, w);
+                for (uint32_t x = 0; x < ow; x++) d[x] = row[x * s];
+            }
+            if (!luma_only) {
+                for (uint32_t y = 0; y < oh / 2; y++, d += ow) {
+                    if (s == 1) { memcpy(d, va + uvo + (size_t)y * uvs, ow); continue; }
+                    memcpy(row, va + uvo + (size_t)y * s * uvs, w);
+                    for (uint32_t x = 0; x < ow; x += 2) memcpy(d + x, row + (size_t)x * s, 2);
+                }
+            }
+            hal_mem_unmap(mh);
+
+            stereo_ipc_hdr_t ih = {
+                .t_us = t, .fb_ts = fts, .eye = eye, .w = ow, .h = oh,
+                .fmt = luma_only ? STEREO_FMT_Y8 : STEREO_FMT_NV12,
+                .data_len = (uint32_t)pix_len,
+            };
+            enqueue_frame(&ih, out);
+        } else {
+            free(out);
+        }
+    }
+    return real_push(h, plane, frame_ptr);
+}
+
+static struct {
+    const char *sym;
+    void *fn, **real;
+    void **slot;
+    void *orig;
+    bool done;
+} HOOKS[] = {
+    { "duss_hal_display_aquire_plane", (void *)hook_acquire, (void **)&real_acquire, NULL, NULL, false },
+    { "duss_hal_display_push_frame",   (void *)hook_push,    (void **)&real_push,    NULL, NULL, false },
+    { "duss_hal_display_release_plane",(void *)hook_release, (void **)&real_release, NULL, NULL, false },
+};
+#define N_HOOKS (sizeof HOOKS / sizeof HOOKS[0])
+
+static void install_slot(size_t i, void **slot, void *orig) {
+    uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE);
+    uintptr_t page = (uintptr_t)slot & ~(pg - 1);
+    if (mprotect((void *)page, pg, PROT_READ | PROT_WRITE) == 0) {
+        void *cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+        Dl_info di;
+        bool is_self = (cur == HOOKS[i].fn) ||
+                       (cur && dladdr(cur, &di) && di.dli_fname && strstr(di.dli_fname, "stereo_cam.so"));
+        *HOOKS[i].real = (cur && !is_self) ? cur : orig;
+        __atomic_store_n(slot, HOOKS[i].fn, __ATOMIC_SEQ_CST);
+        mprotect((void *)page, pg, PROT_READ);
+        HOOKS[i].slot = slot;
+        HOOKS[i].orig = orig;
+        HOOKS[i].done = true;
+    }
+}
+
+static void ensure_got_chained(void) {
+    pthread_mutex_lock(&g_mu);
+    for (size_t i = 0; i < N_HOOKS; i++) {
+        if (HOOKS[i].slot && __atomic_load_n(HOOKS[i].slot, __ATOMIC_RELAXED) != HOOKS[i].fn)
+            install_slot(i, HOOKS[i].slot, HOOKS[i].orig);
+    }
+    pthread_mutex_unlock(&g_mu);
+}
+
+static bool ends_with(const char *s, const char *end) {
+    size_t n = s ? strlen(s) : 0, m = strlen(end);
+    return n >= m && !strcmp(s + n - m, end);
+}
+
+static int hook_cb(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size; (void)data;
+    if (!ends_with(info->dlpi_name, SINK_LIB)) return 0;
+    const ElfW(Dyn) *dyn = NULL;
+    for (unsigned i = 0; i < info->dlpi_phnum; i++)
+        if (info->dlpi_phdr[i].p_type == PT_DYNAMIC)
+            dyn = (const ElfW(Dyn) *)(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
+    const ElfW(Sym) *symtab = NULL;
+    const char *strtab = NULL;
+    const ElfW(Rela) *jmprel = NULL;
+    size_t pltrelsz = 0;
+    for (const ElfW(Dyn) *d = dyn; d && d->d_tag != DT_NULL; d++) {
+        uintptr_t v = (uintptr_t)d->d_un.d_ptr;
+        if (v && v < info->dlpi_addr) v += (uintptr_t)info->dlpi_addr;
+        if (d->d_tag == DT_SYMTAB) symtab = (const ElfW(Sym) *)v;
+        else if (d->d_tag == DT_STRTAB) strtab = (const char *)v;
+        else if (d->d_tag == DT_JMPREL) jmprel = (const ElfW(Rela) *)v;
+        else if (d->d_tag == DT_PLTRELSZ) pltrelsz = d->d_un.d_val;
+    }
+    if (!symtab || !strtab || !jmprel) return 0;
+    void *hal = dlopen("libduml_hal.so", RTLD_NOW | RTLD_NOLOAD);
+    if (!hal) return 0;
+    uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE);
+    for (size_t i = 0; i < N_HOOKS; i++) {
+        if (HOOKS[i].done) continue;
+        void *orig = dlsym(hal, HOOKS[i].sym);
+        if (!orig) continue;
+        for (size_t o = 0; o < pltrelsz / sizeof *jmprel; o++) {
+            if (!strcmp(strtab + symtab[ELF64_R_SYM(jmprel[o].r_info)].st_name, HOOKS[i].sym)) {
+                void **slot = (void **)(info->dlpi_addr + jmprel[o].r_offset);
+                install_slot(i, slot, orig);
+            }
+        }
+    }
+    return 0;
+}
+
+/* Called ONCE by bin/stereo_cam via ptrace inject_call() inside dji_media_server.
+ * arg format: "<ctrl_shm_path>,<unix_sock_path>" */
+__attribute__((visibility("default"))) int stereo_cam_arm(const char *arg);
+__attribute__((visibility("default"))) int stereo_cam_arm(const char *arg) {
+    if (!arg) return -1;
+    char cpath[256] = {0}, spath[256] = {0};
+    if (sscanf(arg, "%255[^,],%255s", cpath, spath) != 2)
+        return -2;
+
+    pthread_mutex_lock(&g_mu);
+    if (!g_ctrl) {
+        int cfd = open(cpath, O_RDONLY | O_CLOEXEC);
+        if (cfd >= 0) {
+            void *p = mmap(NULL, sizeof(stereo_ctrl_t), PROT_READ, MAP_SHARED, cfd, 0);
+            close(cfd);
+            if (p != MAP_FAILED) g_ctrl = (stereo_ctrl_t *)p;
+        }
+    }
+    if (spath[0]) snprintf(g_sock_path, sizeof g_sock_path, "%s", spath);
+    if (!g_armed) {
+        void *hal = dlopen("libduml_hal.so", RTLD_NOW | RTLD_NOLOAD);
+        if (hal) {
+            hal_mem_map   = (mem_map_fn)dlsym(hal, "duss_hal_mem_map");
+            hal_mem_unmap = (mem_unmap_fn)dlsym(hal, "duss_hal_mem_unmap");
+        }
+        dl_iterate_phdr(hook_cb, NULL);
+        g_armed = 1;
+    }
+    if (!g_tx_started) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, tx_thread, NULL) == 0) {
+            pthread_detach(th);
+            g_tx_started = 1;
+        }
+    }
+    pthread_mutex_unlock(&g_mu);
+    return g_ctrl ? 0 : -3;
+}
+
+/* Preload entry point when loaded into dji_glasses — does nothing (hook only activates in dji_media_server). */
+__attribute__((visibility("default"))) int tg_mod_init(const tg_host *host) {
+    (void)host;
+    return 0;
+}

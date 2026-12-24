@@ -1,0 +1,74 @@
+{
+  "schema": 3,
+  "sdk": "^1.1.0",
+  "id": "stereo_cam",
+  "name": "Stereo Cam",
+  "version": "0.2.0",
+  "summary": "Stream synced front stereo cameras (NV12/Y8) and 100 Hz IMU with CLOCK_MONOTONIC timestamps to a PC for 3D room scanning and stereo calibration.",
+  "license": "AGPL-3.0-or-later",
+  "platforms": { "zv902": "1.0.1600" },
+  "maturity": "alpha",
+  "default": false,
+  "requires": { "core.hub": "^1.0.0", "core.menu": "^1.0.0" },
+  "build": {
+    "preload": {
+      "src": ["hook.c"],
+      "cflags": ["-U_FORTIFY_SOURCE"]
+    },
+    "bins": {
+      "stereo_cam": {
+        "src": ["main.c", "inject.c"]
+      }
+    }
+  },
+  "menu": [
+    {
+      "label": "Stereo Cam",
+      "subtitle": "Stream L+R cameras + 100 Hz IMU on TCP 47900",
+      "run": "stereo_cam",
+      "args": [],
+      "priority": 260,
+      "kind": "toggle",
+      "state": "stereo_cam/status"
+    }
+  ],
+  "config": {
+    "port": {
+      "type": "string",
+      "label": "TCP port",
+      "default": "47900",
+      "help": "TCP port for stereo_recv.py (over Network Wi-Fi or adb forward)."
+    },
+    "scale": {
+      "type": "enum",
+      "label": "Resolution",
+      "options": ["1280x720", "640x360"],
+      "default": "640x360",
+      "help": "1280x720 (scale=1, best for USB / calibration) or 640x360 (scale=2, best for untethered 5 GHz Wi-Fi)."
+    },
+    "fps": {
+      "type": "enum",
+      "label": "Target FPS",
+      "options": ["5", "10", "15", "20", "30"],
+      "default": "10",
+      "help": "Stereo frame rate cap per eye."
+    },
+    "luma_only": {
+      "type": "bool",
+      "label": "Grayscale (Y8) only",
+      "default": false,
+      "help": "Send Y-plane only (33% less bandwidth; ideal for SLAM/calibration)."
+    }
+  },
+  "home": {
+    "order": 35,
+    "glyph": "cast",
+    "idle": "Off",
+    "hint": "Open 3D Real View (PiP off) and connect stereo_recv.py",
+    "card": true,
+    "footer": "Stereo",
+    "pills": ["picture"],
+    "logs": [{ "label": "Stereo Cam", "file": "stereo_cam.log" }]
+  },
+  "page": { "status": true }
+}
