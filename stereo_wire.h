@@ -36,6 +36,8 @@
 #define STEREO_INFO_BODY 16u
 #define STEREO_IMUS_BODY 32u
 #define STEREO_FRAM_HEAD 32u
+#define STEREO_HUDS_HEAD 8u
+#define STEREO_HUDS_MAX  (96u * 72u)
 
 /* Max single eye frame: 1280 * 720 * 3/2 = 1,382,400 bytes + headers */
 #define STEREO_MAX_FRAME_BYTES (1280u * 720u * 3u / 2u)

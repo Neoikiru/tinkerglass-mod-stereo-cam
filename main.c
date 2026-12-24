@@ -23,6 +23,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include "hud.h"
 #include "inject.h"
 #include "stereo_wire.h"
 #include "tg_hub.h"
@@ -298,12 +299,33 @@ int main(void) {
                 set_capture(1, scale, fps, flags & STEREO_FLAG_LUMA_ONLY);
                 write_status("green", "Streaming", scale == 1 ? "1280x720 stereo + 100Hz IMU" : "640x360 stereo + 100Hz IMU");
 
-                /* Block until client sends QUIT or disconnects */
+                /* Receive HUDS overlay updates or QUIT until client disconnects */
                 uint8_t qh[8];
+                uint8_t hud_buf[STEREO_HUDS_HEAD + STEREO_HUDS_MAX];
                 while (!g_stop && recv_all(c, qh, 8) == 0) {
+                    uint32_t rlen = get_be32(qh);
+                    uint32_t blen = (rlen >= 4u) ? (rlen - 4u) : 0u;
                     if (memcmp(qh + 4, "QUIT", 4) == 0) break;
+                    if (memcmp(qh + 4, "HUDS", 4) == 0 && blen >= STEREO_HUDS_HEAD && blen <= sizeof hud_buf) {
+                        if (recv_all(c, hud_buf, blen) < 0) break;
+                        uint16_t gw = (uint16_t)((hud_buf[0] << 8) | hud_buf[1]);
+                        uint16_t gh = (uint16_t)((hud_buf[2] << 8) | hud_buf[3]);
+                        uint8_t pct = hud_buf[4];
+                        if ((uint32_t)gw * gh == blen - STEREO_HUDS_HEAD)
+                            (void)stereo_hud_draw(gw, gh, pct, hud_buf + STEREO_HUDS_HEAD);
+                    } else if (blen > 0) {
+                        /* Skip unknown record body cleanly */
+                        uint8_t skip[256];
+                        while (blen > 0) {
+                            uint32_t chunk = blen > sizeof skip ? (uint32_t)sizeof skip : blen;
+                            if (recv_all(c, skip, chunk) < 0) { blen = 1; break; }
+                            blen -= chunk;
+                        }
+                        if (blen > 0) break;
+                    }
                 }
 
+                stereo_hud_close();
                 set_capture(0, scale, fps, 0);
                 pthread_mutex_lock(&g_tx_mu);
                 g_client_fd = -1;
@@ -314,6 +336,7 @@ int main(void) {
         close(c);
     }
 
+    stereo_hud_close();
     set_capture(0, 2, 10, 0);
     shutdown(tcp_srv, SHUT_RDWR);
     shutdown(ipc_srv, SHUT_RDWR);
