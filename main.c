@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -25,6 +26,7 @@
 
 #include "inject.h"
 #include "stereo_wire.h"
+#include "tg_contract.h"
 #include "tg_hub.h"
 #include "tg_status.h"
 
@@ -37,6 +39,46 @@ static char g_ctrl_path[256];
 static char g_hook_so[256];
 static stereo_ctrl_t *g_ctrl;
 static pid_t g_armed_pid;
+static int g_hide_fd = -1;
+
+/* Acquire core.display gui_hide lease (hides DJI "cannot connect to air unit" popup) */
+static void gui_hide_begin(void) {
+    if (g_hide_fd >= 0) return;
+    const char *root = getenv("TG_RUN_ROOT");
+    if (!root || !*root) root = TG_PATH_RUN;
+    char p_hide[256], p_ack[256];
+    snprintf(p_hide, sizeof p_hide, "%s/%s", root, TG_FILE_GUI_HIDE);
+    snprintf(p_ack,  sizeof p_ack,  "%s/%s", root, TG_FILE_GUI_HIDDEN);
+
+    int fd = -1;
+    for (int tries = 0; tries < 5; tries++) {
+        fd = open(p_hide, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+        if (fd < 0) return;
+        if (flock(fd, LOCK_EX | LOCK_NB) < 0) { close(fd); fd = -1; usleep(20000); continue; }
+        struct stat st1, st2;
+        if (fstat(fd, &st1) == 0 && stat(p_hide, &st2) == 0 && st1.st_ino == st2.st_ino) break;
+        close(fd); fd = -1;
+    }
+    if (fd < 0) return;
+    char b[64];
+    int n = snprintf(b, sizeof b, "%d alpha=0 keys=", (int)getpid());
+    memset(b + n, ' ', sizeof b - 1 - (size_t)n);
+    b[sizeof b - 1] = '\n';
+    if (ftruncate(fd, 0) == 0) (void)!pwrite(fd, b, sizeof b, 0);
+    g_hide_fd = fd;
+    for (int i = 0; i < 20 && access(p_ack, F_OK) != 0; i++) usleep(20000);
+}
+
+static void gui_hide_end(void) {
+    if (g_hide_fd < 0) return;
+    const char *root = getenv("TG_RUN_ROOT");
+    if (!root || !*root) root = TG_PATH_RUN;
+    char p_hide[256];
+    snprintf(p_hide, sizeof p_hide, "%s/%s", root, TG_FILE_GUI_HIDE);
+    unlink(p_hide);
+    close(g_hide_fd);
+    g_hide_fd = -1;
+}
 
 static void on_sig(int sig) { (void)sig; g_stop = 1; }
 
@@ -312,6 +354,7 @@ int main(void) {
                         uint8_t pct = hud_buf[4];
                         uint32_t n = (uint32_t)gw * gh;
                         if (n > 0 && n <= STEREO_HUD_N && blen == STEREO_HUDS_HEAD + n * 2u && g_ctrl) {
+                            gui_hide_begin();
                             g_ctrl->hud_gw = gw;
                             g_ctrl->hud_gh = gh;
                             g_ctrl->hud_pct = pct;
@@ -333,6 +376,7 @@ int main(void) {
                 }
 
                 if (g_ctrl) __atomic_store_n(&g_ctrl->hud_active, 0u, __ATOMIC_RELEASE);
+                gui_hide_end();
                 set_capture(0, scale, fps, 0);
                 pthread_mutex_lock(&g_tx_mu);
                 g_client_fd = -1;
@@ -344,6 +388,7 @@ int main(void) {
     }
 
     if (g_ctrl) __atomic_store_n(&g_ctrl->hud_active, 0u, __ATOMIC_RELEASE);
+    gui_hide_end();
     set_capture(0, 2, 10, 0);
     shutdown(tcp_srv, SHUT_RDWR);
     shutdown(ipc_srv, SHUT_RDWR);
