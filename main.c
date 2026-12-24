@@ -41,12 +41,19 @@ static stereo_ctrl_t *g_ctrl;
 static pid_t g_armed_pid;
 static int g_hide_fd = -1;
 
+static void get_run_root(char *out, size_t n) {
+    const char *root = getenv("TG_RUN_ROOT");
+    if (root && *root) { snprintf(out, n, "%s", root); return; }
+    snprintf(out, n, "%s", g_run_dir);
+    char *sl = strrchr(out, '/');
+    if (sl && sl != out) *sl = '\0';
+}
+
 /* Acquire core.display gui_hide lease (hides DJI "cannot connect to air unit" popup) */
 static void gui_hide_begin(void) {
     if (g_hide_fd >= 0) return;
-    const char *root = getenv("TG_RUN_ROOT");
-    if (!root || !*root) root = TG_PATH_RUN;
-    char p_hide[256], p_ack[256];
+    char root[256], p_hide[300], p_ack[300];
+    get_run_root(root, sizeof root);
     snprintf(p_hide, sizeof p_hide, "%s/%s", root, TG_FILE_GUI_HIDE);
     snprintf(p_ack,  sizeof p_ack,  "%s/%s", root, TG_FILE_GUI_HIDDEN);
 
@@ -71,9 +78,8 @@ static void gui_hide_begin(void) {
 
 static void gui_hide_end(void) {
     if (g_hide_fd < 0) return;
-    const char *root = getenv("TG_RUN_ROOT");
-    if (!root || !*root) root = TG_PATH_RUN;
-    char p_hide[256];
+    char root[256], p_hide[300];
+    get_run_root(root, sizeof root);
     snprintf(p_hide, sizeof p_hide, "%s/%s", root, TG_FILE_GUI_HIDE);
     unlink(p_hide);
     close(g_hide_fd);
@@ -340,28 +346,44 @@ int main(void) {
                 set_capture(1, scale, fps, flags & STEREO_FLAG_LUMA_ONLY);
                 write_status("green", "Streaming", scale == 1 ? "1280x720 stereo + 100Hz IMU" : "640x360 stereo + 100Hz IMU");
 
-                /* Receive HUDS 3D stereo overlay updates or QUIT until client disconnects */
+                /* Receive LINE 3D wireframe overlay updates or QUIT until client disconnects */
                 uint8_t qh[8];
-                uint8_t hud_buf[STEREO_HUDS_HEAD + STEREO_HUD_N * 2u];
-                while (!g_stop && recv_all(c, qh, 8) == 0) {
+                uint8_t *line_buf = (uint8_t *)malloc(STEREO_LINE_HEAD + STEREO_MAX_SEGS * 18u);
+                while (!g_stop && line_buf && recv_all(c, qh, 8) == 0) {
                     uint32_t rlen = get_be32(qh);
                     uint32_t blen = (rlen >= 4u) ? (rlen - 4u) : 0u;
                     if (memcmp(qh + 4, "QUIT", 4) == 0) break;
-                    if (memcmp(qh + 4, "HUDS", 4) == 0 && blen >= STEREO_HUDS_HEAD && blen <= sizeof hud_buf) {
-                        if (recv_all(c, hud_buf, blen) < 0) break;
-                        uint16_t gw = (uint16_t)((hud_buf[0] << 8) | hud_buf[1]);
-                        uint16_t gh = (uint16_t)((hud_buf[2] << 8) | hud_buf[3]);
-                        uint8_t pct = hud_buf[4];
-                        uint32_t n = (uint32_t)gw * gh;
-                        if (n > 0 && n <= STEREO_HUD_N && blen == STEREO_HUDS_HEAD + n * 2u && g_ctrl) {
+                    if (memcmp(qh + 4, "LINE", 4) == 0 && blen >= STEREO_LINE_HEAD &&
+                        blen <= STEREO_LINE_HEAD + STEREO_MAX_SEGS * 18u) {
+                        if (recv_all(c, line_buf, blen) < 0) break;
+                        uint16_t nl = (uint16_t)((line_buf[0] << 8) | line_buf[1]);
+                        uint16_t nr = (uint16_t)((line_buf[2] << 8) | line_buf[3]);
+                        uint8_t pct = line_buf[4];
+                        uint32_t expect = STEREO_LINE_HEAD + (uint32_t)(nl + nr) * 9u;
+                        if (nl <= STEREO_MAX_SEGS && nr <= STEREO_MAX_SEGS && blen == expect && g_ctrl) {
                             gui_hide_begin();
-                            g_ctrl->hud_gw = gw;
-                            g_ctrl->hud_gh = gh;
+                            __atomic_store_n(&g_ctrl->hud_active, 0u, __ATOMIC_RELEASE);
+                            g_ctrl->n_segs_l = nl;
+                            g_ctrl->n_segs_r = nr;
                             g_ctrl->hud_pct = pct;
-                            memcpy(g_ctrl->hud_text, hud_buf + 8, 60);
+                            memcpy(g_ctrl->hud_text, line_buf + 8, 60);
                             g_ctrl->hud_text[59] = '\0';
-                            memcpy(g_ctrl->hud_cells, hud_buf + STEREO_HUDS_HEAD, n);
-                            memcpy(g_ctrl->hud_disp, hud_buf + STEREO_HUDS_HEAD + n, n);
+                            const uint8_t *p = line_buf + STEREO_LINE_HEAD;
+                            for (uint16_t i = 0; i < nl; i++, p += 8) {
+                                g_ctrl->segs_l[i].x0 = (int16_t)((p[0] << 8) | p[1]);
+                                g_ctrl->segs_l[i].y0 = (int16_t)((p[2] << 8) | p[3]);
+                                g_ctrl->segs_l[i].x1 = (int16_t)((p[4] << 8) | p[5]);
+                                g_ctrl->segs_l[i].y1 = (int16_t)((p[6] << 8) | p[7]);
+                            }
+                            for (uint16_t i = 0; i < nr; i++, p += 8) {
+                                g_ctrl->segs_r[i].x0 = (int16_t)((p[0] << 8) | p[1]);
+                                g_ctrl->segs_r[i].y0 = (int16_t)((p[2] << 8) | p[3]);
+                                g_ctrl->segs_r[i].x1 = (int16_t)((p[4] << 8) | p[5]);
+                                g_ctrl->segs_r[i].y1 = (int16_t)((p[6] << 8) | p[7]);
+                            }
+                            if (nl) memcpy(g_ctrl->col_l, p, nl);
+                            p += nl;
+                            if (nr) memcpy(g_ctrl->col_r, p, nr);
                             __atomic_store_n(&g_ctrl->hud_active, 1u, __ATOMIC_RELEASE);
                         }
                     } else if (blen > 0) {
@@ -374,6 +396,7 @@ int main(void) {
                         if (blen > 0) break;
                     }
                 }
+                free(line_buf);
 
                 if (g_ctrl) __atomic_store_n(&g_ctrl->hud_active, 0u, __ATOMIC_RELEASE);
                 gui_hide_end();

@@ -36,29 +36,33 @@
 #define STEREO_INFO_BODY 16u
 #define STEREO_IMUS_BODY 32u
 #define STEREO_FRAM_HEAD 32u
-#define STEREO_HUD_GW    48u
-#define STEREO_HUD_GH    36u
-#define STEREO_HUD_N     (STEREO_HUD_GW * STEREO_HUD_GH)
-#define STEREO_HUDS_HEAD 68u  /* gw(2) gh(2) pct(1) pad(3) text(60) + cells(N) + disp_px(N) */
+#define STEREO_MAX_SEGS  1024u
+#define STEREO_LINE_HEAD 68u  /* n_l(2) n_r(2) pct(1) pad(3) text(60) + segs_l(n_l*8) + segs_r(n_r*8) + col_l(n_l) + col_r(n_r) */
 
 /* Max single eye frame: 1280 * 720 * 3/2 = 1,382,400 bytes + headers */
 #define STEREO_MAX_FRAME_BYTES (1280u * 720u * 3u / 2u)
 #define STEREO_MAX_RECORD      (4u + STEREO_FRAM_HEAD + STEREO_MAX_FRAME_BYTES)
 
+typedef struct {
+    int16_t x0, y0, x1, y1;
+} stereo_seg_t;
+
 /* Shared-memory control block ($TG_RUN_DIR/ctrl.shm): avoids ptrace per connect/disconnect
- * and carries the live 3D stereo AR HUD grid + disparity + floating stats into hook.c. */
+ * and carries the world-locked 3D stereo wireframe (projected per eye) + floating stats. */
 typedef struct {
     uint32_t active;
     uint32_t scale;
     uint32_t fps;
     uint32_t luma_only;
     uint32_t hud_active;
-    uint16_t hud_gw;
-    uint16_t hud_gh;
+    uint16_t n_segs_l;
+    uint16_t n_segs_r;
     uint8_t  hud_pct;
     char     hud_text[60];
-    uint8_t  hud_cells[STEREO_HUD_N]; /* 0=clear, 1=red needs angles, 2=yellow partial */
-    uint8_t  hud_disp[STEREO_HUD_N];  /* stereo disparity in 928x720 pixels for Right eye */
+    stereo_seg_t segs_l[STEREO_MAX_SEGS];
+    stereo_seg_t segs_r[STEREO_MAX_SEGS];
+    uint8_t      col_l[STEREO_MAX_SEGS]; /* 0 = Quest cyan (>=2 angles), 1 = amber (1 angle) */
+    uint8_t      col_r[STEREO_MAX_SEGS];
 } stereo_ctrl_t;
 
 typedef struct {

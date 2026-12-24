@@ -181,88 +181,58 @@ static void nv12_text(uint8_t *va, uint32_t st, uint32_t uvs, uint32_t uvo,
     }
 }
 
-/* Translucent NV12 surface tint (preserves 100% of real room luminance/detail while tinting chroma!) */
-static void nv12_tint_surface(uint8_t *va, uint32_t st, uint32_t uvs, uint32_t uvo,
-                              int max_w, int max_h, int x0, int y0, int x1, int y1,
-                              uint8_t target_u, uint8_t target_v, bool draw_mesh) {
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > max_w) x1 = max_w;
-    if (y1 > max_h) y1 = max_h;
-    if (x0 >= x1 || y0 >= y1) return;
-
-    /* Smooth chroma wash (50% blend toward Meta Quest cyan or amber) */
-    int ux0 = x0 & ~1, ux1 = (x1 + 1) & ~1;
-    if (ux1 > max_w) ux1 = max_w & ~1;
-    for (int y = y0 / 2; y < (y1 + 1) / 2; y++) {
-        uint8_t *row = va + uvo + (size_t)y * uvs;
-        for (int x = ux0; x < ux1; x += 2) {
-            row[x]     = (uint8_t)((row[x]     + target_u) >> 1);
-            row[x + 1] = (uint8_t)((row[x + 1] + target_v) >> 1);
+/* Fast Bresenham line drawer on NV12 (2px thick glowing Meta Quest cyan/amber wireframe) */
+static void nv12_line(uint8_t *va, uint32_t st, uint32_t uvs, uint32_t uvo,
+                      int mw, int mh, int x0, int y0, int x1, int y1,
+                      uint8_t Y, uint8_t U, uint8_t V) {
+    int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
+    int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
+    int err = dx + dy;
+    int steps = 0;
+    for (;;) {
+        if (x0 >= 0 && x0 + 1 < mw && y0 >= 0 && y0 + 1 < mh) {
+            va[(size_t)y0 * st + x0] = Y;
+            va[(size_t)y0 * st + x0 + 1] = Y;
+            va[(size_t)(y0 + 1) * st + x0] = Y;
+            uint8_t *uv = va + uvo + (size_t)(y0 >> 1) * uvs + (x0 & ~1);
+            uv[0] = U;
+            uv[1] = V;
         }
-    }
-
-    /* Subtle glowing mesh edge (brighten Y slightly along top/left + diagonal = polygonal mesh feel) */
-    if (draw_mesh) {
-        uint8_t *rtop = va + (size_t)y0 * st;
-        for (int x = x0; x < x1; x++) {
-            int yv = rtop[x] + 45;
-            rtop[x] = (uint8_t)(yv > 240 ? 240 : yv);
-        }
-        int w = x1 - x0, h = y1 - y0;
-        for (int dy = 0; dy < h; dy++) {
-            uint8_t *ry = va + (size_t)(y0 + dy) * st;
-            int yv = ry[x0] + 45;
-            ry[x0] = (uint8_t)(yv > 240 ? 240 : yv);
-            int dx = (dy * w) / (h > 0 ? h : 1);
-            if (x0 + dx < x1) {
-                int yd = ry[x0 + dx] + 30;
-                ry[x0 + dx] = (uint8_t)(yd > 235 ? 235 : yd);
-            }
-        }
+        if ((x0 == x1 && y0 == y1) || ++steps > 1200) break;
+        int e2 = err * 2;
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
     }
 }
 
 static void draw_stereo_hud_nv12(uint8_t *va, uint32_t w, uint32_t h,
                                  uint32_t st, uint32_t uvs, uint32_t uvo, uint32_t eye) {
     if (!g_ctrl || !__atomic_load_n(&g_ctrl->hud_active, __ATOMIC_ACQUIRE)) return;
-    uint16_t gw = g_ctrl->hud_gw;
-    uint16_t gh = g_ctrl->hud_gh;
-    uint8_t pct = g_ctrl->hud_pct;
-    if (!gw || !gh || (uint32_t)gw * gh > STEREO_HUD_N) return;
 
-    /* Active wide-FOV display area is 928x720 (left-aligned inside 1280x720 frame) */
     int aw = (w >= 928u) ? 928 : (int)w;
     int ah = (int)h;
 
-    for (uint16_t r = 0; r < gh; r++) {
-        int y0 = (r * ah) / gh;
-        int y1 = ((r + 1) * ah) / gh;
-        for (uint16_t c = 0; c < gw; c++) {
-            uint32_t idx = (uint32_t)r * gw + c;
-            uint8_t v = g_ctrl->hud_cells[idx];
-            if (v == 0) continue; /* Unscanned = raw clean Real View */
-            int dx = (eye == 1u) ? -(int)g_ctrl->hud_disp[idx] : 0;
-            int x0 = (c * aw) / gw + dx;
-            int x1 = ((c + 1) * aw) / gw + dx;
-            if (v == 3)
-                /* Well-scanned (>=3 angles): Meta Quest glowing cyan surface + triangle mesh lines */
-                nv12_tint_surface(va, st, uvs, uvo, aw, ah, x0, y0, x1, y1, 210, 50, true);
-            else if (v == 2)
-                /* Partial (2 angles): soft warm amber surface wash */
-                nv12_tint_surface(va, st, uvs, uvo, aw, ah, x0, y0, x1, y1, 50, 175, false);
-        }
+    uint16_t n = (eye == 0u) ? g_ctrl->n_segs_l : g_ctrl->n_segs_r;
+    if (n > STEREO_MAX_SEGS) n = STEREO_MAX_SEGS;
+    const stereo_seg_t *segs = (eye == 0u) ? g_ctrl->segs_l : g_ctrl->segs_r;
+    const uint8_t *cols = (eye == 0u) ? g_ctrl->col_l : g_ctrl->col_r;
+
+    for (uint16_t i = 0; i < n; i++) {
+        if (cols[i] == 0)
+            nv12_line(va, st, uvs, uvo, aw, ah, segs[i].x0, segs[i].y0, segs[i].x1, segs[i].y1, 215, 220, 40);  /* Quest cyan */
+        else
+            nv12_line(va, st, uvs, uvo, aw, ah, segs[i].x0, segs[i].y0, segs[i].x1, segs[i].y1, 195, 45, 195);  /* Warm amber */
     }
 
-    /* Floating stats pill + coverage bar */
-    int fdx = (eye == 1u) ? -24 : 0;
-    int px0 = 140 + fdx, px1 = aw - 140 + fdx;
+    /* Clean static top stats bar (same screen position in both eyes) */
+    uint8_t pct = g_ctrl->hud_pct;
+    int px0 = 140, px1 = aw - 140;
     nv12_rect(va, st, uvs, uvo, aw, ah, px0, 14, px1, 56, 24, 128, 128);
     nv12_box(va, st, uvs, uvo, aw, ah, px0, 14, px1, 56, 1, 180, 128, 128);
     int bx0 = px0 + 10, bx1 = px1 - 10;
     int fw = ((bx1 - bx0) * (pct > 100 ? 100 : pct)) / 100;
     nv12_rect(va, st, uvs, uvo, aw, ah, bx0, 44, bx1, 51, 50, 128, 128);
-    if (fw > 0) nv12_rect(va, st, uvs, uvo, aw, ah, bx0, 44, bx0 + fw, 51, 180, 210, 50); /* Quest cyan */
+    if (fw > 0) nv12_rect(va, st, uvs, uvo, aw, ah, bx0, 44, bx0 + fw, 51, 185, 220, 40);
     char txt[60];
     memcpy(txt, g_ctrl->hud_text, sizeof txt);
     txt[59] = '\0';
