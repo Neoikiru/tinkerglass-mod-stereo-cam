@@ -35,34 +35,44 @@
 #define STEREO_HELO_BODY 16u
 #define STEREO_INFO_BODY 16u
 #define STEREO_IMUS_BODY 32u
-#define STEREO_FRAM_HEAD 32u
-#define STEREO_MAX_SEGS  1024u
-#define STEREO_LINE_HEAD 68u  /* n_l(2) n_r(2) pct(1) pad(3) text(60) + segs_l(n_l*8) + segs_r(n_r*8) + col_l(n_l) + col_r(n_r) */
+#define STEREO_FRAM_HEAD  32u
+#define STEREO_MAX_EDGES  1536u
+/* MSH3 body: n_edges(2) pct(1) pad(1) text(60) + fx,fy,cx,cy,baseline(20) + t_wc(12) + R_imu_ref(36) = 132 B + edges(n*14) */
+#define STEREO_MSH3_HEAD  132u
 
 /* Max single eye frame: 1280 * 720 * 3/2 = 1,382,400 bytes + headers */
 #define STEREO_MAX_FRAME_BYTES (1280u * 720u * 3u / 2u)
 #define STEREO_MAX_RECORD      (4u + STEREO_FRAM_HEAD + STEREO_MAX_FRAME_BYTES)
 
-typedef struct {
-    int16_t x0, y0, x1, y1;
-} stereo_seg_t;
+typedef struct __attribute__((packed)) {
+    int16_t ax_mm, ay_mm, az_mm;
+    int16_t bx_mm, by_mm, bz_mm;
+    uint8_t col; /* 0 = Quest cyan (>=2 angles), 1 = warm amber (1 angle) */
+    uint8_t pad;
+} stereo_edge3d_t;
 
-/* Shared-memory control block ($TG_RUN_DIR/ctrl.shm): avoids ptrace per connect/disconnect
- * and carries the world-locked 3D stereo wireframe (projected per eye) + floating stats. */
+/* Shared-memory control block ($TG_RUN_DIR/ctrl.shm): carries 100 Hz live IMU
+ * and 3D world mesh edges for <5 ms 60 Hz on-device stereo reprojection in hook.c. */
 typedef struct {
     uint32_t active;
     uint32_t scale;
     uint32_t fps;
     uint32_t luma_only;
+
+    /* Live 100 Hz on-device IMU quaternion (seqlock: odd = writing, even = stable) */
+    uint32_t imu_seq;
+    float    imu_qw, imu_qx, imu_qy, imu_qz;
+
+    /* 3D world mesh + camera projection state (seqlock: hud_seq) */
     uint32_t hud_active;
-    uint16_t n_segs_l;
-    uint16_t n_segs_r;
+    uint32_t hud_seq;
+    uint16_t n_edges;
     uint8_t  hud_pct;
     char     hud_text[60];
-    stereo_seg_t segs_l[STEREO_MAX_SEGS];
-    stereo_seg_t segs_r[STEREO_MAX_SEGS];
-    uint8_t      col_l[STEREO_MAX_SEGS]; /* 0 = Quest cyan (>=2 angles), 1 = amber (1 angle) */
-    uint8_t      col_r[STEREO_MAX_SEGS];
+    float    fx, fy, cx, cy, baseline_m;
+    float    t_wc[3];
+    float    R_imu_ref[9];
+    stereo_edge3d_t edges[STEREO_MAX_EDGES];
 } stereo_ctrl_t;
 
 typedef struct {

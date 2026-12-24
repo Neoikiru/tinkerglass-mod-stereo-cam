@@ -184,6 +184,16 @@ static void *imu_thread(void *arg) {
         if (r < 0) break;
         if (r == 0) continue;
         if (m.hdr.type == TG_HUB_SAMPLE && m.hdr.topic == TG_HUB_TOPIC_IMU) {
+            /* Publish live 100 Hz IMU to ctrl.shm for 60 Hz on-device 3D HUD reprojection */
+            if (g_ctrl) {
+                uint32_t s = __atomic_load_n(&g_ctrl->imu_seq, __ATOMIC_RELAXED);
+                __atomic_store_n(&g_ctrl->imu_seq, s + 1u, __ATOMIC_RELEASE);
+                g_ctrl->imu_qw = m.u.imu.w;
+                g_ctrl->imu_qx = m.u.imu.x;
+                g_ctrl->imu_qy = m.u.imu.y;
+                g_ctrl->imu_qz = m.u.imu.z;
+                __atomic_store_n(&g_ctrl->imu_seq, s + 2u, __ATOMIC_RELEASE);
+            }
             uint8_t b[STEREO_IMUS_BODY];
             put_be64(b + 0,  m.u.imu.t_us);
             put_be32(b + 8,  m.u.imu.mcu_t_us);
@@ -346,44 +356,40 @@ int main(void) {
                 set_capture(1, scale, fps, flags & STEREO_FLAG_LUMA_ONLY);
                 write_status("green", "Streaming", scale == 1 ? "1280x720 stereo + 100Hz IMU" : "640x360 stereo + 100Hz IMU");
 
-                /* Receive LINE 3D wireframe overlay updates or QUIT until client disconnects */
+                /* Receive MSH3 3D world mesh updates or QUIT until client disconnects */
                 uint8_t qh[8];
-                uint8_t *line_buf = (uint8_t *)malloc(STEREO_LINE_HEAD + STEREO_MAX_SEGS * 18u);
-                while (!g_stop && line_buf && recv_all(c, qh, 8) == 0) {
+                size_t msh_cap = STEREO_MSH3_HEAD + STEREO_MAX_EDGES * sizeof(stereo_edge3d_t);
+                uint8_t *msh_buf = (uint8_t *)malloc(msh_cap);
+                while (!g_stop && msh_buf && recv_all(c, qh, 8) == 0) {
                     uint32_t rlen = get_be32(qh);
                     uint32_t blen = (rlen >= 4u) ? (rlen - 4u) : 0u;
                     if (memcmp(qh + 4, "QUIT", 4) == 0) break;
-                    if (memcmp(qh + 4, "LINE", 4) == 0 && blen >= STEREO_LINE_HEAD &&
-                        blen <= STEREO_LINE_HEAD + STEREO_MAX_SEGS * 18u) {
-                        if (recv_all(c, line_buf, blen) < 0) break;
-                        uint16_t nl = (uint16_t)((line_buf[0] << 8) | line_buf[1]);
-                        uint16_t nr = (uint16_t)((line_buf[2] << 8) | line_buf[3]);
-                        uint8_t pct = line_buf[4];
-                        uint32_t expect = STEREO_LINE_HEAD + (uint32_t)(nl + nr) * 9u;
-                        if (nl <= STEREO_MAX_SEGS && nr <= STEREO_MAX_SEGS && blen == expect && g_ctrl) {
+                    if (memcmp(qh + 4, "MSH3", 4) == 0 && blen >= STEREO_MSH3_HEAD && blen <= msh_cap) {
+                        if (recv_all(c, msh_buf, blen) < 0) break;
+                        uint16_t ne = (uint16_t)((msh_buf[0] << 8) | msh_buf[1]);
+                        uint8_t pct = msh_buf[2];
+                        uint32_t expect = STEREO_MSH3_HEAD + (uint32_t)ne * (uint32_t)sizeof(stereo_edge3d_t);
+                        if (ne <= STEREO_MAX_EDGES && blen == expect && g_ctrl) {
                             gui_hide_begin();
-                            __atomic_store_n(&g_ctrl->hud_active, 0u, __ATOMIC_RELEASE);
-                            g_ctrl->n_segs_l = nl;
-                            g_ctrl->n_segs_r = nr;
+                            uint32_t s = __atomic_load_n(&g_ctrl->hud_seq, __ATOMIC_RELAXED);
+                            __atomic_store_n(&g_ctrl->hud_seq, s + 1u, __ATOMIC_RELEASE);
+                            g_ctrl->n_edges = ne;
                             g_ctrl->hud_pct = pct;
-                            memcpy(g_ctrl->hud_text, line_buf + 8, 60);
+                            memcpy(g_ctrl->hud_text, msh_buf + 4, 60);
                             g_ctrl->hud_text[59] = '\0';
-                            const uint8_t *p = line_buf + STEREO_LINE_HEAD;
-                            for (uint16_t i = 0; i < nl; i++, p += 8) {
-                                g_ctrl->segs_l[i].x0 = (int16_t)((p[0] << 8) | p[1]);
-                                g_ctrl->segs_l[i].y0 = (int16_t)((p[2] << 8) | p[3]);
-                                g_ctrl->segs_l[i].x1 = (int16_t)((p[4] << 8) | p[5]);
-                                g_ctrl->segs_l[i].y1 = (int16_t)((p[6] << 8) | p[7]);
-                            }
-                            for (uint16_t i = 0; i < nr; i++, p += 8) {
-                                g_ctrl->segs_r[i].x0 = (int16_t)((p[0] << 8) | p[1]);
-                                g_ctrl->segs_r[i].y0 = (int16_t)((p[2] << 8) | p[3]);
-                                g_ctrl->segs_r[i].x1 = (int16_t)((p[4] << 8) | p[5]);
-                                g_ctrl->segs_r[i].y1 = (int16_t)((p[6] << 8) | p[7]);
-                            }
-                            if (nl) memcpy(g_ctrl->col_l, p, nl);
-                            p += nl;
-                            if (nr) memcpy(g_ctrl->col_r, p, nr);
+                            /* Little-endian floats + packed int16 edges directly from Python struct.pack('<...') */
+                            const uint8_t *fp = msh_buf + 64;
+                            float params[17];
+                            memcpy(params, fp, sizeof params);
+                            g_ctrl->fx = params[0];
+                            g_ctrl->fy = params[1];
+                            g_ctrl->cx = params[2];
+                            g_ctrl->cy = params[3];
+                            g_ctrl->baseline_m = params[4];
+                            memcpy(g_ctrl->t_wc, &params[5], 3 * sizeof(float));
+                            memcpy(g_ctrl->R_imu_ref, &params[8], 9 * sizeof(float));
+                            if (ne) memcpy(g_ctrl->edges, msh_buf + STEREO_MSH3_HEAD, ne * sizeof(stereo_edge3d_t));
+                            __atomic_store_n(&g_ctrl->hud_seq, s + 2u, __ATOMIC_RELEASE);
                             __atomic_store_n(&g_ctrl->hud_active, 1u, __ATOMIC_RELEASE);
                         }
                     } else if (blen > 0) {
@@ -396,7 +402,7 @@ int main(void) {
                         if (blen > 0) break;
                     }
                 }
-                free(line_buf);
+                free(msh_buf);
 
                 if (g_ctrl) __atomic_store_n(&g_ctrl->hud_active, 0u, __ATOMIC_RELEASE);
                 gui_hide_end();
