@@ -703,8 +703,159 @@ __attribute__((visibility("default"))) int stereo_cam_arm(const char *arg) {
     return g_ctrl ? 0 : -3;
 }
 
-/* Preload entry point when loaded into dji_glasses — does nothing (hook only activates in dji_media_server). */
+/* ---- dji_glasses O4 link banner suppression while stereo_cam is streaming ----
+ *
+ * In 3D Real View, DJI's "Connection failed. Try to link..." toast (kind=8, code=12)
+ * and "Connecting to DJI O4 Air Unit" capsule (kind=6, code=16) are rendered by
+ * dji_glasses (libew_gls.so) and composited to BOTH eyes by ComposerDSP, so hiding
+ * VOP 0's GUI plane alone does not hide them.
+ *
+ * Interposing the same libew_gls.so PLT hooks used by mods/analog (stock_ui.c) hides
+ * only those two O4 link notifications while ctrl.shm active != 0 (leaving low-battery,
+ * overheating, and all other alerts untouched), and cleanly restores them on stop.
+ * Chains via dlsym(RTLD_NEXT, ...) to coexist with mods/analog and core.display.
+ */
+#define EW_NOTE_KIND 0x80
+#define EW_NOTE_CODE 0x84
+
+static int ew_is_note(const void *n, int kind, int code) {
+    return n && *(const int32_t *)((const char *)n + EW_NOTE_KIND) == kind &&
+           *(const int32_t *)((const char *)n + EW_NOTE_CODE) == code;
+}
+
+static const tg_host *g_host;
+static const tg_display_api *g_ui_disp;
+static void *volatile g_ui_root;
+static volatile int g_ui_hide;
+static char g_ui_ctrl_path[256];
+
+static int   (*g_ui_count)(void *);
+static void *(*g_ui_at)(void *, int);
+static void  (*g_ui_set_visible)(void *, unsigned char);
+static void  (*g_ui_capsule_event)(void *, void *);
+static void  (*g_ui_toast_event)(void *, void *);
+static void *g_vmt_notes;
+static void *g_vmt_capsule;
+static void *g_vmt_toast;
+
+__attribute__((visibility("default"))) int CoreRoot__DoesNeedUpdate(void *root);
+__attribute__((visibility("default"))) int CoreRoot__DoesNeedUpdate(void *root) {
+    static int (*real)(void *);
+    if (!real) real = (int (*)(void *))dlsym(RTLD_NEXT, "CoreRoot__DoesNeedUpdate");
+    __atomic_store_n(&g_ui_root, root, __ATOMIC_RELAXED);
+    return real ? real(root) : 0;
+}
+
+__attribute__((visibility("default"))) void DuNotificationViewCapsule_UpdateCaption(void *self, void *note);
+__attribute__((visibility("default"))) void DuNotificationViewCapsule_UpdateCaption(void *self, void *note) {
+    static void (*real)(void *, void *);
+    if (!real) real = (void (*)(void *, void *))dlsym(RTLD_NEXT, "DuNotificationViewCapsule_UpdateCaption");
+    if (__atomic_load_n(&g_ui_hide, __ATOMIC_ACQUIRE) && g_ui_set_visible && ew_is_note(note, 6, 16)) {
+        g_ui_set_visible(self, 0);
+        return;
+    }
+    if (real) real(self, note);
+}
+
+__attribute__((visibility("default"))) void DuNotificationViewToast_PopUpWithNotification(void *self, void *note);
+__attribute__((visibility("default"))) void DuNotificationViewToast_PopUpWithNotification(void *self, void *note) {
+    static void (*real)(void *, void *);
+    if (!real) real = (void (*)(void *, void *))dlsym(RTLD_NEXT, "DuNotificationViewToast_PopUpWithNotification");
+    if (__atomic_load_n(&g_ui_hide, __ATOMIC_ACQUIRE) && ew_is_note(note, 8, 12))
+        note = NULL;
+    if (real) real(self, note);
+}
+
+static void *ui_child(void *group, void *vmt) {
+    if (!group || !vmt || !g_ui_count || !g_ui_at) return NULL;
+    for (int i = 0, n = g_ui_count(group); i < n; i++) {
+        void *v = g_ui_at(group, i);
+        if (v && *(void **)v == vmt) return v;
+    }
+    return NULL;
+}
+
+static void ui_banner_apply(void *arg) {
+    (void)arg;
+    void *root = __atomic_load_n(&g_ui_root, __ATOMIC_RELAXED);
+    if (!root) return;
+    void *notes = ui_child(root, g_vmt_notes);
+    void *c = ui_child(notes, g_vmt_capsule);
+    void *t = ui_child(notes, g_vmt_toast);
+    if (c && g_ui_capsule_event) g_ui_capsule_event(c, c);
+    if (t && g_ui_toast_event)   g_ui_toast_event(t, t);
+    if (g_host) {
+        int hide = __atomic_load_n(&g_ui_hide, __ATOMIC_RELAXED);
+        TG_LOG(g_host, TG_INFO, "O4 link banners %s (notes=%d cap=%d toast=%d)",
+               hide ? "hidden" : "restored", notes != NULL, c != NULL, t != NULL);
+    }
+}
+
+static void *ui_banner_thread(void *arg) {
+    (void)arg;
+    while (!dlopen("libew_gls.so", RTLD_NOW | RTLD_NOLOAD))
+        usleep(200000);
+
+    *(void **)&g_ui_count         = dlsym(RTLD_DEFAULT, "CoreGroup_CountViews");
+    *(void **)&g_ui_at            = dlsym(RTLD_DEFAULT, "CoreGroup_GetViewAtIndex");
+    *(void **)&g_ui_set_visible   = dlsym(RTLD_DEFAULT, "CoreGroup__OnSetVisible");
+    *(void **)&g_ui_capsule_event = dlsym(RTLD_DEFAULT, "DuNotificationViewCapsule_onEvent");
+    *(void **)&g_ui_toast_event   = dlsym(RTLD_DEFAULT, "DuNotificationViewToast_onEvent");
+    g_vmt_notes                   = dlsym(RTLD_DEFAULT, "__vmt_DuNotificationViewView");
+    g_vmt_capsule                 = dlsym(RTLD_DEFAULT, "__vmt_DuNotificationViewCapsule");
+    g_vmt_toast                   = dlsym(RTLD_DEFAULT, "__vmt_DuNotificationViewToast");
+
+    for (int i = 0; i < 50 && !g_ui_disp && g_host; i++) {
+        g_ui_disp = (const tg_display_api *)g_host->service_get(TG_SERVICE_DISPLAY, 2);
+        if (!g_ui_disp) usleep(200000);
+    }
+
+    int syms_ok = g_ui_count && g_ui_at && g_ui_set_visible &&
+                  g_ui_capsule_event && g_ui_toast_event &&
+                  g_vmt_notes && g_vmt_capsule && g_vmt_toast;
+    if (g_host) {
+        TG_LOG(g_host, syms_ok && g_ui_disp ? TG_INFO : TG_WARN,
+               "ui banner hook armed (ctrl=%s syms=%d disp=%d)",
+               g_ui_ctrl_path, syms_ok, g_ui_disp != NULL);
+    }
+
+    int was = 0;
+    for (;;) {
+        usleep(250000);
+        int want = 0;
+        int fd = open(g_ui_ctrl_path, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            uint32_t active = 0;
+            if (pread(fd, &active, sizeof active, 0) == (ssize_t)sizeof active && active != 0)
+                want = 1;
+            close(fd);
+        }
+        if (want == was) continue;
+        __atomic_store_n(&g_ui_hide, want, __ATOMIC_RELEASE);
+        if (g_ui_disp && g_ui_disp->ui_post && __atomic_load_n(&g_ui_root, __ATOMIC_RELAXED)) {
+            if (g_ui_disp->ui_post(ui_banner_apply, NULL) == 0)
+                was = want;
+        }
+    }
+    return NULL;
+}
+
+/* Preload entry point when loaded into dji_glasses. */
 __attribute__((visibility("default"))) int tg_mod_init(const tg_host *host) {
-    (void)host;
+    g_host = host;
+    if (!host || !host->path) return 0;
+    char run[220];
+    int n = host->path(TG_PATH_KIND_RUN, NULL, run, (int)sizeof run);
+    if (n <= 0 || n >= (int)sizeof run) {
+        TG_LOG(host, TG_WARN, "ui banner hook skipped: TG_PATH_KIND_RUN unavailable (%d)", n);
+        return 0;
+    }
+    snprintf(g_ui_ctrl_path, sizeof g_ui_ctrl_path, "%s/ctrl.shm", run);
+    pthread_t th;
+    if (pthread_create(&th, NULL, ui_banner_thread, NULL) == 0) {
+        pthread_detach(th);
+    } else {
+        TG_LOG(host, TG_WARN, "ui banner hook skipped: pthread_create failed");
+    }
     return 0;
 }
