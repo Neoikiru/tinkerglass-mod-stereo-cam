@@ -272,19 +272,42 @@ static void draw_stereo_hud_nv12(uint8_t *va, uint32_t w, uint32_t h,
     int ah = (int)h;
     const float Z_NEAR = 0.25f;
 
+    /* If calibrated raw per-eye matrices (CAM2) were provided, project directly into the
+     * exact raw Left/Right NV12 camera frames (fixes 19+ px stereo disparity / depth float!). */
+    int use_cam2 = (__atomic_load_n(&g_ctrl->cam2_valid, __ATOMIC_ACQUIRE) != 0 && eye < 2u);
+    float c_fx = fx, c_fy = fy, c_cx = cx, c_cy = cy;
+    float cR[9] = { 1,0,0, 0,1,0, 0,0,1 };
+    float ct[3] = { -base_off, 0.0f, 0.0f };
+    if (use_cam2) {
+        c_fx = g_ctrl->cam2[eye].fx;
+        c_fy = g_ctrl->cam2[eye].fy;
+        c_cx = g_ctrl->cam2[eye].cx;
+        c_cy = g_ctrl->cam2[eye].cy;
+        memcpy(cR, g_ctrl->cam2[eye].R, sizeof cR);
+        memcpy(ct, g_ctrl->cam2[eye].t, sizeof ct);
+    }
+
     /* On-device 60 Hz 3D->2D projection of all smooth world-locked mesh edges! */
     for (uint16_t i = 0; i < ne; i++) {
         const stereo_edge3d_t e = g_ctrl->hud_slot[front].edges[i];
         float ax = e.ax_mm * 0.001f - tw[0], ay = e.ay_mm * 0.001f - tw[1], az = e.az_mm * 0.001f - tw[2];
         float bx = e.bx_mm * 0.001f - tw[0], by = e.by_mm * 0.001f - tw[1], bz = e.bz_mm * 0.001f - tw[2];
 
-        float acx = R00 * ax + R01 * ay + R02 * az;
-        float acy = R10 * ax + R11 * ay + R12 * az;
-        float acz = R20 * ax + R21 * ay + R22 * az;
+        float arx = R00 * ax + R01 * ay + R02 * az;
+        float ary = R10 * ax + R11 * ay + R12 * az;
+        float arz = R20 * ax + R21 * ay + R22 * az;
 
-        float bcx = R00 * bx + R01 * by + R02 * bz;
-        float bcy = R10 * bx + R11 * by + R12 * bz;
-        float bcz = R20 * bx + R21 * by + R22 * bz;
+        float brx = R00 * bx + R01 * by + R02 * bz;
+        float bry = R10 * bx + R11 * by + R12 * bz;
+        float brz = R20 * bx + R21 * by + R22 * bz;
+
+        float acx = cR[0] * arx + cR[1] * ary + cR[2] * arz + ct[0];
+        float acy = cR[3] * arx + cR[4] * ary + cR[5] * arz + ct[1];
+        float acz = cR[6] * arx + cR[7] * ary + cR[8] * arz + ct[2];
+
+        float bcx = cR[0] * brx + cR[1] * bry + cR[2] * brz + ct[0];
+        float bcy = cR[3] * brx + cR[4] * bry + cR[5] * brz + ct[1];
+        float bcz = cR[6] * brx + cR[7] * bry + cR[8] * brz + ct[2];
 
         if (acz < Z_NEAR && bcz < Z_NEAR) continue;
         if (acz < Z_NEAR) {
@@ -295,10 +318,10 @@ static void draw_stereo_hud_nv12(uint8_t *va, uint32_t w, uint32_t h,
             bcx += t * (acx - bcx); bcy += t * (acy - bcy); bcz = Z_NEAR;
         }
 
-        int x0 = (int)(fx * ((acx - base_off) / acz) + cx);
-        int y0 = (int)(fy * (acy / acz) + cy);
-        int x1 = (int)(fx * ((bcx - base_off) / bcz) + cx);
-        int y1 = (int)(fy * (bcy / bcz) + cy);
+        int x0 = (int)(c_fx * (acx / acz) + c_cx);
+        int y0 = (int)(c_fy * (acy / acz) + c_cy);
+        int x1 = (int)(c_fx * (bcx / bcz) + c_cx);
+        int y1 = (int)(c_fy * (bcy / bcz) + c_cy);
 
         if ((x0 < -40 && x1 < -40) || (x0 > aw + 40 && x1 > aw + 40) ||
             (y0 < -40 && y1 < -40) || (y0 > ah + 40 && y1 > ah + 40))

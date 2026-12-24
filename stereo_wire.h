@@ -39,6 +39,8 @@
 #define STEREO_MAX_EDGES  1536u
 /* MSH3 body: n_edges(2) pct(1) pad(1) text(60) + fx,fy,cx,cy,baseline(20) + t_wc(12) + R_imu_ref(36) = 132 B + edges(n*14) */
 #define STEREO_MSH3_HEAD  132u
+/* CAM2 body: 2 eyes * (fx, fy, cx, cy, R[9], t[3]) = 32 floats = 128 bytes */
+#define STEREO_CAM2_BODY  128u
 
 /* Max single eye frame: 1280 * 720 * 3/2 = 1,382,400 bytes + headers */
 #define STEREO_MAX_FRAME_BYTES (1280u * 720u * 3u / 2u)
@@ -62,6 +64,14 @@ typedef struct {
     /* Live 100 Hz on-device IMU quaternion (seqlock: odd = writing, even = stable) */
     uint32_t imu_seq;
     float    imu_qw, imu_qx, imu_qy, imu_qz;
+
+    /* Exact calibrated raw Left/Right camera projection (sent once via CAM2) */
+    uint32_t cam2_valid;
+    struct {
+        float fx, fy, cx, cy;
+        float R[9]; /* R_rect_left_to_raw_eye (row-major) */
+        float t[3]; /* translation in meters in raw eye frame */
+    } cam2[2];
 
     /* Double-buffered 3D world mesh (zero mid-frame tearing / underdrawing!) */
     uint32_t hud_active;

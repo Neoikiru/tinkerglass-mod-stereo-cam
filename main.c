@@ -364,7 +364,23 @@ int main(void) {
                     uint32_t rlen = get_be32(qh);
                     uint32_t blen = (rlen >= 4u) ? (rlen - 4u) : 0u;
                     if (memcmp(qh + 4, "QUIT", 4) == 0) break;
-                    if (memcmp(qh + 4, "MSH3", 4) == 0 && blen >= STEREO_MSH3_HEAD && blen <= msh_cap) {
+                    if (memcmp(qh + 4, "CAM2", 4) == 0 && blen == STEREO_CAM2_BODY) {
+                        if (recv_all(c, msh_buf, blen) < 0) break;
+                        if (g_ctrl) {
+                            float f32[32];
+                            memcpy(f32, msh_buf, sizeof f32);
+                            for (int ei = 0; ei < 2; ei++) {
+                                const float *p = &f32[ei * 16];
+                                g_ctrl->cam2[ei].fx = p[0];
+                                g_ctrl->cam2[ei].fy = p[1];
+                                g_ctrl->cam2[ei].cx = p[2];
+                                g_ctrl->cam2[ei].cy = p[3];
+                                memcpy(g_ctrl->cam2[ei].R, p + 4, 9 * sizeof(float));
+                                memcpy(g_ctrl->cam2[ei].t, p + 13, 3 * sizeof(float));
+                            }
+                            __atomic_store_n(&g_ctrl->cam2_valid, 1u, __ATOMIC_RELEASE);
+                        }
+                    } else if (memcmp(qh + 4, "MSH3", 4) == 0 && blen >= STEREO_MSH3_HEAD && blen <= msh_cap) {
                         if (recv_all(c, msh_buf, blen) < 0) break;
                         uint16_t ne = (uint16_t)((msh_buf[0] << 8) | msh_buf[1]);
                         uint8_t pct = msh_buf[2];
@@ -402,7 +418,10 @@ int main(void) {
                 }
                 free(msh_buf);
 
-                if (g_ctrl) __atomic_store_n(&g_ctrl->hud_active, 0u, __ATOMIC_RELEASE);
+                if (g_ctrl) {
+                    __atomic_store_n(&g_ctrl->hud_active, 0u, __ATOMIC_RELEASE);
+                    __atomic_store_n(&g_ctrl->cam2_valid, 0u, __ATOMIC_RELEASE);
+                }
                 gui_hide_end();
                 set_capture(0, scale, fps, 0);
                 pthread_mutex_lock(&g_tx_mu);
