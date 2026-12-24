@@ -63,16 +63,18 @@ typedef struct {
     uint32_t imu_seq;
     float    imu_qw, imu_qx, imu_qy, imu_qz;
 
-    /* 3D world mesh + camera projection state (seqlock: hud_seq) */
+    /* Double-buffered 3D world mesh (zero mid-frame tearing / underdrawing!) */
     uint32_t hud_active;
-    uint32_t hud_seq;
-    uint16_t n_edges;
-    uint8_t  hud_pct;
-    char     hud_text[60];
-    float    fx, fy, cx, cy, baseline_m;
-    float    t_wc[3];
-    float    R_imu_ref[9];
-    stereo_edge3d_t edges[STEREO_MAX_EDGES];
+    uint32_t hud_front; /* 0 or 1: active read slot for 60 Hz hook.c */
+    struct {
+        uint16_t n_edges;
+        uint8_t  hud_pct;
+        char     hud_text[60];
+        float    fx, fy, cx, cy, baseline_m;
+        float    t_wc[3];
+        float    R_imu_ref[9];
+        stereo_edge3d_t edges[STEREO_MAX_EDGES];
+    } hud_slot[2];
 } stereo_ctrl_t;
 
 typedef struct {

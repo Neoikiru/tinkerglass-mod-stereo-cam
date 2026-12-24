@@ -241,19 +241,19 @@ static void draw_stereo_hud_nv12(uint8_t *va, uint32_t w, uint32_t h,
         if (s1 == s2) break;
     }
 
-    /* Snapshot projection params + edge count (skip frame only if mid-update) */
-    uint32_t hs1 = __atomic_load_n(&g_ctrl->hud_seq, __ATOMIC_ACQUIRE);
-    if (hs1 & 1u) return;
-    uint16_t ne = g_ctrl->n_edges;
+    /* Read from frozen front buffer (double-buffered -> zero mid-frame breaks or blinking!) */
+    uint32_t front = __atomic_load_n(&g_ctrl->hud_front, __ATOMIC_ACQUIRE) & 1u;
+    uint16_t ne = g_ctrl->hud_slot[front].n_edges;
     if (ne > STEREO_MAX_EDGES) ne = STEREO_MAX_EDGES;
-    float fx = g_ctrl->fx, fy = g_ctrl->fy, cx = g_ctrl->cx, cy = g_ctrl->cy;
-    float base_off = (eye == 1u) ? g_ctrl->baseline_m : 0.0f;
-    float tw[3] = { g_ctrl->t_wc[0], g_ctrl->t_wc[1], g_ctrl->t_wc[2] };
+    float fx = g_ctrl->hud_slot[front].fx, fy = g_ctrl->hud_slot[front].fy;
+    float cx = g_ctrl->hud_slot[front].cx, cy = g_ctrl->hud_slot[front].cy;
+    float base_off = (eye == 1u) ? g_ctrl->hud_slot[front].baseline_m : 0.0f;
+    float tw[3] = { g_ctrl->hud_slot[front].t_wc[0], g_ctrl->hud_slot[front].t_wc[1], g_ctrl->hud_slot[front].t_wc[2] };
     float R_ref[9];
-    memcpy(R_ref, g_ctrl->R_imu_ref, sizeof R_ref);
-    uint8_t pct = g_ctrl->hud_pct;
+    memcpy(R_ref, g_ctrl->hud_slot[front].R_imu_ref, sizeof R_ref);
+    uint8_t pct = g_ctrl->hud_slot[front].hud_pct;
     char txt[60];
-    memcpy(txt, g_ctrl->hud_text, sizeof txt);
+    memcpy(txt, g_ctrl->hud_slot[front].hud_text, sizeof txt);
     txt[59] = '\0';
 
     /* Compute live R_wc = P_imu_to_cam * (R_ref * R_imu) * P_imu_to_cam^T, then R_cw = R_wc^T */
@@ -264,7 +264,6 @@ static void draw_stereo_hud_nv12(uint8_t *va, uint32_t w, uint32_t h,
     mat3_mul(R_ref, R_imu, R_wi);
     mat3_mul(P_ic, R_wi, tmp);
     mat3_mul(tmp, P_ict, R_wc);
-    /* Transpose R_wc -> R_cw */
     float R00 = R_wc[0], R01 = R_wc[3], R02 = R_wc[6];
     float R10 = R_wc[1], R11 = R_wc[4], R12 = R_wc[7];
     float R20 = R_wc[2], R21 = R_wc[5], R22 = R_wc[8];
@@ -275,8 +274,7 @@ static void draw_stereo_hud_nv12(uint8_t *va, uint32_t w, uint32_t h,
 
     /* On-device 60 Hz 3D->2D projection of all smooth world-locked mesh edges! */
     for (uint16_t i = 0; i < ne; i++) {
-        if (__atomic_load_n(&g_ctrl->hud_seq, __ATOMIC_RELAXED) != hs1) break;
-        const stereo_edge3d_t e = g_ctrl->edges[i];
+        const stereo_edge3d_t e = g_ctrl->hud_slot[front].edges[i];
         float ax = e.ax_mm * 0.001f - tw[0], ay = e.ay_mm * 0.001f - tw[1], az = e.az_mm * 0.001f - tw[2];
         float bx = e.bx_mm * 0.001f - tw[0], by = e.by_mm * 0.001f - tw[1], bz = e.bz_mm * 0.001f - tw[2];
 

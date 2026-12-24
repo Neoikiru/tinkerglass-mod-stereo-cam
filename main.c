@@ -371,25 +371,23 @@ int main(void) {
                         uint32_t expect = STEREO_MSH3_HEAD + (uint32_t)ne * (uint32_t)sizeof(stereo_edge3d_t);
                         if (ne <= STEREO_MAX_EDGES && blen == expect && g_ctrl) {
                             gui_hide_begin();
-                            uint32_t s = __atomic_load_n(&g_ctrl->hud_seq, __ATOMIC_RELAXED);
-                            __atomic_store_n(&g_ctrl->hud_seq, s + 1u, __ATOMIC_RELEASE);
-                            g_ctrl->n_edges = ne;
-                            g_ctrl->hud_pct = pct;
-                            memcpy(g_ctrl->hud_text, msh_buf + 4, 60);
-                            g_ctrl->hud_text[59] = '\0';
-                            /* Little-endian floats + packed int16 edges directly from Python struct.pack('<...') */
+                            uint32_t back = 1u - (__atomic_load_n(&g_ctrl->hud_front, __ATOMIC_RELAXED) & 1u);
+                            g_ctrl->hud_slot[back].n_edges = ne;
+                            g_ctrl->hud_slot[back].hud_pct = pct;
+                            memcpy(g_ctrl->hud_slot[back].hud_text, msh_buf + 4, 60);
+                            g_ctrl->hud_slot[back].hud_text[59] = '\0';
                             const uint8_t *fp = msh_buf + 64;
                             float params[17];
                             memcpy(params, fp, sizeof params);
-                            g_ctrl->fx = params[0];
-                            g_ctrl->fy = params[1];
-                            g_ctrl->cx = params[2];
-                            g_ctrl->cy = params[3];
-                            g_ctrl->baseline_m = params[4];
-                            memcpy(g_ctrl->t_wc, &params[5], 3 * sizeof(float));
-                            memcpy(g_ctrl->R_imu_ref, &params[8], 9 * sizeof(float));
-                            if (ne) memcpy(g_ctrl->edges, msh_buf + STEREO_MSH3_HEAD, ne * sizeof(stereo_edge3d_t));
-                            __atomic_store_n(&g_ctrl->hud_seq, s + 2u, __ATOMIC_RELEASE);
+                            g_ctrl->hud_slot[back].fx = params[0];
+                            g_ctrl->hud_slot[back].fy = params[1];
+                            g_ctrl->hud_slot[back].cx = params[2];
+                            g_ctrl->hud_slot[back].cy = params[3];
+                            g_ctrl->hud_slot[back].baseline_m = params[4];
+                            memcpy(g_ctrl->hud_slot[back].t_wc, &params[5], 3 * sizeof(float));
+                            memcpy(g_ctrl->hud_slot[back].R_imu_ref, &params[8], 9 * sizeof(float));
+                            if (ne) memcpy(g_ctrl->hud_slot[back].edges, msh_buf + STEREO_MSH3_HEAD, ne * sizeof(stereo_edge3d_t));
+                            __atomic_store_n(&g_ctrl->hud_front, back, __ATOMIC_RELEASE);
                             __atomic_store_n(&g_ctrl->hud_active, 1u, __ATOMIC_RELEASE);
                         }
                     } else if (blen > 0) {
