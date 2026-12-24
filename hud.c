@@ -20,10 +20,10 @@
 
 #include "hud.h"
 
-#define HUD_W          960
+#define HUD_W          928
 #define HUD_H          720
-#define HUD_X          ((1920 - HUD_W) / 2)
-#define HUD_Y          ((1080 - HUD_H) / 2)
+#define HUD_X          176  /* (1280 - 928) / 2 — exact 1:1 match to realview_wide on 1280x720 3D VOP */
+#define HUD_Y          0
 #define HUD_STRIDE     ((HUD_W * 4 + 255) & ~255)
 #define HUD_BUFS       4
 #define ACQUIRE_MODE   6
@@ -337,9 +337,10 @@ int stereo_hud_draw(uint16_t gw, uint16_t gh, uint8_t pct, const uint8_t *cells)
 
     memset(va, 0, (size_t)HUD_STRIDE * HUD_H);
 
-    const uint32_t RED_EDGE   = 0xBB3038F8u;
-    const uint32_t RED_FILL   = 0x2A2020E0u;
-    const uint32_t YEL_EDGE   = 0x7720C8F0u;
+    /* Little-endian BGRA in memory = 0xAARRGGBB as uint32_t */
+    const uint32_t RED_EDGE   = 0xBBF83830u;
+    const uint32_t RED_FILL   = 0x28E02020u;
+    const uint32_t YEL_EDGE   = 0x77F0C820u;
 
     for (uint16_t r = 0; r < gh; r++) {
         int y0 = (r * HUD_H) / gh;
