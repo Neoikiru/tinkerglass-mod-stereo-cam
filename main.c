@@ -2,6 +2,16 @@
  * main.c — bin/stereo_cam: TCP server + 100 Hz core.hub IMU subscriber +
  * dji_media_server hook injector for synced stereo camera + IMU streaming.
  *
+ * Threading model:
+ *   - main thread: TCP accept loop, HELO/INFO handshake, live config reload per
+ *     session, and inbound PC -> goggles AR HUD / minimap commands (CAM2, MSH3,
+ *     MMAP, MPOS, QUIT) written into double-buffered $TG_RUN_DIR/ctrl.shm.
+ *   - imu_thread: subscribes to core.hub 100 Hz IMU, updates ctrl.shm via seqlock
+ *     (for <5 ms 60 Hz on-device reprojection), and streams IMUS records over TCP.
+ *   - ipc_thread + 2 enc_worker_threads (L/R): receives raw NV12/Y8 frames from
+ *     hook.c over $TG_RUN_DIR/frames.sock, optionally encodes NV12 -> NEON JPEG
+ *     in parallel per eye, and streams FRAM records over TCP.
+ *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 #ifndef _GNU_SOURCE
@@ -49,6 +59,7 @@ typedef struct {
     uint32_t luma_only; /* 0 or 1 */
     uint32_t jpeg;      /* 0 or 1 */
     uint32_t minimap;   /* 0=off, 1=tl, 2=tr, 3=bl, 4=br */
+    uint32_t crosshair; /* 0 or 1 */
 } stereo_cfg_t;
 
 static int cfg_value(const char *text, const char *key, char *out, size_t n) {
@@ -74,13 +85,16 @@ static uint32_t cfg_parse_bool(const char *s, uint32_t def) {
     return def;
 }
 
+/* Parse key=value settings from $TG_CONFIG_FILE (reloaded on each client HELO
+ * so live settings take effect without restarting stereo_cam). */
 static void load_config(stereo_cfg_t *c) {
     c->port      = STEREO_DEFAULT_PORT;
     c->scale     = 1u;  /* default: 1280x720 */
-    c->fps       = 15u; /* default: 15 fps */
+    c->fps       = 20u; /* default: 20 fps */
     c->luma_only = 0u;  /* default: false */
     c->jpeg      = 1u;  /* default: true */
     c->minimap   = 4u;  /* default: br */
+    c->crosshair = 1u;  /* default: true */
 
     char path[300], text[4096], v[64];
     const char *env = getenv("TG_CONFIG_FILE");
@@ -117,6 +131,8 @@ static void load_config(stereo_cfg_t *c) {
         else if (!strcmp(v, "bl")) c->minimap = 3u;
         else if (!strcmp(v, "br")) c->minimap = 4u;
     }
+    if (cfg_value(text, "crosshair", v, sizeof v))
+        c->crosshair = cfg_parse_bool(v, c->crosshair);
 }
 
 static void on_sig(int sig) { (void)sig; g_stop = 1; }
@@ -494,9 +510,11 @@ int main(void) {
                     luma_only = (flags & STEREO_FLAG_LUMA_ONLY) ? 1u : 0u;
                     use_jpeg  = (!luma_only && (flags & STEREO_FLAG_JPEG)) ? 1u : 0u;
                 }
-                uint32_t eff_flags = (luma_only ? STEREO_FLAG_LUMA_ONLY : 0u) |
-                                     (use_jpeg  ? STEREO_FLAG_JPEG      : 0u) |
-                                     ((cfg.minimap & 7u) << 8);
+                /* Pack effective stream mode + goggles-side HUD defaults into INFO flags */
+                uint32_t info_flags = (luma_only ? STEREO_FLAG_LUMA_ONLY : 0u) |
+                                      (use_jpeg  ? STEREO_FLAG_JPEG      : 0u) |
+                                      ((cfg.minimap & STEREO_INFO_MINIMAP_MASK) << STEREO_INFO_MINIMAP_SHIFT) |
+                                      (cfg.crosshair ? STEREO_INFO_CROSSHAIR_BIT : 0u);
                 __atomic_store_n(&g_use_jpeg, use_jpeg, __ATOMIC_RELEASE);
 
                 pthread_mutex_lock(&g_tx_mu);
@@ -507,7 +525,7 @@ int main(void) {
                 put_be32(info + 0, STEREO_WIRE_VERSION);
                 put_be32(info + 4, scale);
                 put_be32(info + 8, fps);
-                put_be32(info + 12, eff_flags);
+                put_be32(info + 12, info_flags);
                 (void)send_record("INFO", info, sizeof info);
 
                 (void)ensure_media_server_armed();

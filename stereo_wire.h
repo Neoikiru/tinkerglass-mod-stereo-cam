@@ -1,5 +1,5 @@
 /*
- * stereo_wire.h — shared wire protocol for stereo_cam (goggles <-> PC).
+ * stereo_wire.h — shared TCP wire protocol & ctrl.shm ABI for stereo_cam (goggles <-> PC).
  *
  * Framing: [u32be total_payload_len][4-byte ASCII tag][body...]
  *   where total_payload_len = 4 + body_len.
@@ -15,7 +15,7 @@
  *
  *   goggles -> PC:
  *     INFO  u32be version(1), u32be scale, u32be fps,
- *           u32be flags(bit0=luma_only,bit1=jpeg,bits8..10=minimap_corner)
+ *           u32be flags(bit0=luma_only, bit1=jpeg, bits8..10=minimap_corner, bit11=crosshair)
  *     IMUS  u64be t_us, u32be mcu_t_us, u32be seq, f32be w, f32be x, f32be y, f32be z
  *     FRAM  u64be t_us, u64be fb_ts, u32be eye(0=L,1=R), u32be w, u32be h, u32be fmt(1=Y8,2=NV12,3=JPEG),
  *           raw pixels (w*h for Y8, w*h*3/2 for NV12, variable bytes for JPEG)
@@ -36,9 +36,14 @@
 #define STEREO_FMT_NV12 2u
 #define STEREO_FMT_JPEG 3u
 
-#define STEREO_FLAG_LUMA_ONLY 1u
-#define STEREO_FLAG_JPEG      2u
-#define STEREO_FLAG_CFG_MODE  4u
+#define STEREO_FLAG_LUMA_ONLY     1u
+#define STEREO_FLAG_JPEG          2u
+#define STEREO_FLAG_CFG_MODE      4u
+
+/* INFO flags upper bits (goggles -> PC config defaults) */
+#define STEREO_INFO_MINIMAP_SHIFT 8u
+#define STEREO_INFO_MINIMAP_MASK  7u
+#define STEREO_INFO_CROSSHAIR_BIT (1u << 11)
 
 #define STEREO_HELO_BODY 16u
 #define STEREO_INFO_BODY 16u

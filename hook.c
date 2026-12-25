@@ -1,15 +1,16 @@
 /*
- * hook.c — stereo_cam preload / injected hook inside dji_media_server.
- *
- * Hooks dji::DisplaySink (libOmxLiveDispSink.so) in 3D Real View (PiP off) to capture
- * Left + Right eye NV12/Y8 frames (1280x720 native, or 2x decimated 640x360) with
- * CLOCK_MONOTONIC + hardware FB_TS timestamps, forwarding them over a local Unix socket
- * to bin/stereo_cam.
+ * hook.c — stereo_cam shared library (loaded in two processes):
+ *   1. dji_media_server (injected once via ptrace stereo_cam_arm): hooks
+ *      dji::DisplaySink (libOmxLiveDispSink.so) in 3D Real View (PiP off) to
+ *      capture shutter-synced L+R NV12/Y8 frames and render the 60 Hz binocular
+ *      3D AR HUD + rotating minimap directly onto both eyes' NV12 buffers.
+ *   2. dji_glasses (LD_PRELOAD via tg_mod_init): optionally suppresses DJI's
+ *      O4 "Connection failed" toast/capsule while streaming or enabled.
  *
  * Zero overhead when no PC client is connected (single atomic check in hook_push).
+ * Zero libm dependency (uses self-contained fast trig/rounding + ARM64 fsqrt).
  * Does NOT touch dji_camera3 or any flash partition.
  *
- * Based on tinkerglass-mod-realview-wide (display.c) and mods/screencast (drone.c).
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 #ifndef _GNU_SOURCE
@@ -220,6 +221,17 @@ static void nv12_line(uint8_t *va, uint32_t st, uint32_t uvs, uint32_t uvo,
     }
 }
 
+/* Self-contained libm-free math helpers (no libm dependency in preload .so) */
+static float fast_sinf(float x) {
+    const float PI = 3.14159265f, TWO_PI = 6.28318531f;
+    while (x >  PI) x -= TWO_PI;
+    while (x < -PI) x += TWO_PI;
+    float y = (1.27323954f * x) - (0.405284735f * x * (x < 0.0f ? -x : x));
+    return 0.225f * (y * (y < 0.0f ? -y : y) - y) + y;
+}
+static float fast_cosf(float x) { return fast_sinf(x + 1.57079633f); }
+static int fast_roundi(float x) { return (int)(x + (x >= 0.0f ? 0.5f : -0.5f)); }
+
 /* Clipped Bresenham line drawer on NV12 strictly inside [cx0, cx1) x [cy0, cy1) */
 static void nv12_line_clip(uint8_t *va, uint32_t st, uint32_t uvs, uint32_t uvo,
                            int cx0, int cy0, int cx1, int cy1,
@@ -245,10 +257,10 @@ static void nv12_line_clip(uint8_t *va, uint32_t st, uint32_t uvs, uint32_t uvo,
             }
         }
     }
-    int ix0 = (int)lroundf((float)x0 + t0 * dx);
-    int iy0 = (int)lroundf((float)y0 + t0 * dy);
-    int ix1 = (int)lroundf((float)x0 + t1 * dx);
-    int iy1 = (int)lroundf((float)y0 + t1 * dy);
+    int ix0 = fast_roundi((float)x0 + t0 * dx);
+    int iy0 = fast_roundi((float)y0 + t0 * dy);
+    int ix1 = fast_roundi((float)x0 + t1 * dx);
+    int iy1 = fast_roundi((float)y0 + t1 * dy);
     int adx = abs(ix1 - ix0), sx = ix0 < ix1 ? 1 : -1;
     int ady = -abs(iy1 - iy0), sy = iy0 < iy1 ? 1 : -1;
     int err = adx + ady;
@@ -289,16 +301,6 @@ static void quat_to_rot3(float qw, float qx, float qy, float qz, float R[9]) {
     R[3] = 2.0f * (x * y + z * w);        R[4] = 1.0f - 2.0f * (x * x + z * z); R[5] = 2.0f * (y * z - x * w);
     R[6] = 2.0f * (x * z - y * w);        R[7] = 2.0f * (y * z + x * w);        R[8] = 1.0f - 2.0f * (x * x + y * y);
 }
-
-static float fast_sinf(float x) {
-    const float PI = 3.14159265f, TWO_PI = 6.28318531f;
-    while (x >  PI) x -= TWO_PI;
-    while (x < -PI) x += TWO_PI;
-    float y = (1.27323954f * x) - (0.405284735f * x * (x < 0.0f ? -x : x));
-    return 0.225f * (y * (y < 0.0f ? -y : y) - y) + y;
-}
-static float fast_cosf(float x) { return fast_sinf(x + 1.57079633f); }
-static int fast_roundi(float x) { return (int)(x + (x >= 0.0f ? 0.5f : -0.5f)); }
 
 static void draw_stereo_hud_nv12(uint8_t *va, uint32_t w, uint32_t h,
                                  uint32_t st, uint32_t uvs, uint32_t uvo, uint32_t eye) {
@@ -847,7 +849,6 @@ static int hook_cb(struct dl_phdr_info *info, size_t size, void *data) {
     if (!symtab || !strtab || !jmprel) return 0;
     void *hal = dlopen("libduml_hal.so", RTLD_NOW | RTLD_NOLOAD);
     if (!hal) return 0;
-    uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE);
     for (size_t i = 0; i < N_HOOKS; i++) {
         if (HOOKS[i].done) continue;
         void *orig = dlsym(hal, HOOKS[i].sym);

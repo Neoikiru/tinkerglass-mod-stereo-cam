@@ -3,11 +3,11 @@
   "sdk": "^1.1.0",
   "id": "stereo_cam",
   "name": "Stereo Cam",
-  "version": "0.9.2",
-  "summary": "Stream synced front stereo cameras (NV12/Y8) and 100 Hz IMU with CLOCK_MONOTONIC timestamps to a PC for 3D room scanning and stereo calibration.",
+  "version": "1.0.0",
+  "summary": "Stream synced stereo cameras (NEON JPEG color / NV12 / Y8) and 100 Hz IMU with a 60 Hz binocular 3D AR HUD, rotating on-device minimap, and live settings.",
   "license": "AGPL-3.0-or-later",
   "platforms": { "zv902": "1.0.1600" },
-  "maturity": "alpha",
+  "maturity": "beta",
   "default": false,
   "requires": { "core.hub": "^1.0.0", "core.menu": "^1.0.0" },
   "build": {
@@ -33,12 +33,6 @@
     }
   ],
   "config": {
-    "port": {
-      "type": "string",
-      "label": "TCP port",
-      "default": "47900",
-      "help": "TCP port for stereo_recv.py (over Network Wi-Fi or adb forward)."
-    },
     "scale": {
       "type": "enum",
       "label": "Resolution",
@@ -51,16 +45,9 @@
       "type": "enum",
       "label": "Target FPS",
       "options": ["5", "10", "15", "20", "30"],
-      "default": "15",
+      "default": "20",
       "live": true,
       "help": "Stereo frame rate cap per eye."
-    },
-    "luma_only": {
-      "type": "bool",
-      "label": "Grayscale (Y8) only",
-      "default": false,
-      "live": true,
-      "help": "Send Y-plane only (33% less bandwidth; ideal for SLAM/calibration)."
     },
     "jpeg": {
       "type": "bool",
@@ -68,6 +55,13 @@
       "default": true,
       "live": true,
       "help": "Compress color stereo frames with fast NEON JPEG (~20x less Wi-Fi bandwidth)."
+    },
+    "luma_only": {
+      "type": "bool",
+      "label": "Grayscale (Y8) only",
+      "default": false,
+      "live": true,
+      "help": "Send Y-plane only (33% less bandwidth; ideal for SLAM/calibration)."
     },
     "minimap": {
       "type": "enum",
@@ -77,6 +71,13 @@
       "live": true,
       "help": "Corner for the floating rotating 3D room minimap (PC CLI --minimap overrides this)."
     },
+    "crosshair": {
+      "type": "bool",
+      "label": "Center crosshair & rangefinder",
+      "default": true,
+      "live": true,
+      "help": "Show 3D stereo center crosshair and live distance/error readout (PC CLI --crosshair/--no-crosshair overrides this)."
+    },
     "hide_o4_popup": {
       "type": "enum",
       "label": "Hide O4 connection popup",
@@ -84,6 +85,12 @@
       "default": "streaming",
       "live": true,
       "help": "Hide DJI's 'Connection failed' toast: streaming (while PC is connected), always (whenever Stereo Cam is on), or off."
+    },
+    "port": {
+      "type": "string",
+      "label": "TCP port",
+      "default": "47900",
+      "help": "TCP server port (change via tg web or tg config; takes effect when Stereo Cam restarts)."
     }
   },
   "home": {
