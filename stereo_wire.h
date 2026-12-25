@@ -6,14 +6,14 @@
  *
  *   PC -> goggles:
  *     HELO  u32be version(1), u32be scale(0=cfg,1=1280x720,2=640x360),
- *           u32be fps(0=cfg,1..30), u32be flags(bit0=luma_only)
+ *           u32be fps(0=cfg,1..30), u32be flags(bit0=luma_only,bit1=jpeg)
  *     QUIT  (empty)
  *
  *   goggles -> PC:
  *     INFO  u32be version(1), u32be scale, u32be fps, u32be flags
  *     IMUS  u64be t_us, u32be mcu_t_us, u32be seq, f32be w, f32be x, f32be y, f32be z
- *     FRAM  u64be t_us, u64be fb_ts, u32be eye(0=L,1=R), u32be w, u32be h, u32be fmt(1=Y8,2=NV12),
- *           raw pixels (w*h for Y8, w*h*3/2 for NV12)
+ *     FRAM  u64be t_us, u64be fb_ts, u32be eye(0=L,1=R), u32be w, u32be h, u32be fmt(1=Y8,2=NV12,3=JPEG),
+ *           raw pixels (w*h for Y8, w*h*3/2 for NV12, variable bytes for JPEG)
  *     DONE  utf-8 reason
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
@@ -29,8 +29,10 @@
 
 #define STEREO_FMT_Y8   1u
 #define STEREO_FMT_NV12 2u
+#define STEREO_FMT_JPEG 3u
 
 #define STEREO_FLAG_LUMA_ONLY 1u
+#define STEREO_FLAG_JPEG      2u
 
 #define STEREO_HELO_BODY 16u
 #define STEREO_INFO_BODY 16u

@@ -25,6 +25,7 @@
 #include <unistd.h>
 
 #include "inject.h"
+#include "nv12_jpeg.h"
 #include "stereo_wire.h"
 #include "tg_contract.h"
 #include "tg_hub.h"
@@ -39,6 +40,7 @@ static char g_ctrl_path[256];
 static char g_hook_so[256];
 static stereo_ctrl_t *g_ctrl;
 static pid_t g_armed_pid;
+static uint32_t g_use_jpeg;
 
 static void on_sig(int sig) { (void)sig; g_stop = 1; }
 
@@ -167,7 +169,14 @@ static void *imu_thread(void *arg) {
 static void *ipc_thread(void *arg) {
     int srv = *(int *)arg;
     uint8_t *buf = (uint8_t *)malloc(STEREO_FRAM_HEAD + STEREO_MAX_FRAME_BYTES);
-    if (!buf) return NULL;
+    uint8_t *jbuf = (uint8_t *)malloc(STEREO_FRAM_HEAD + STEREO_MAX_FRAME_BYTES);
+    if (!buf) {
+        free(jbuf);
+        return NULL;
+    }
+
+    nv12_jpeg_enc_t jenc;
+    nv12_jpeg_init(&jenc, 80);
 
     while (!g_stop) {
         int c = accept(srv, NULL, NULL);
@@ -180,6 +189,25 @@ static void *ipc_thread(void *arg) {
             if (recv_all(c, &ih, sizeof ih) < 0) break;
             if (ih.data_len > STEREO_MAX_FRAME_BYTES) break;
             if (recv_all(c, buf + STEREO_FRAM_HEAD, ih.data_len) < 0) break;
+
+            if (jbuf && __atomic_load_n(&g_use_jpeg, __ATOMIC_ACQUIRE) &&
+                ih.fmt == STEREO_FMT_NV12 &&
+                ih.data_len == ih.w * ih.h * 3u / 2u) {
+                size_t jpg_len = nv12_encode_jpeg(
+                    &jenc, buf + STEREO_FRAM_HEAD, ih.w, ih.h,
+                    jbuf + STEREO_FRAM_HEAD, STEREO_MAX_FRAME_BYTES);
+                if (jpg_len > 0 && jpg_len <= STEREO_MAX_FRAME_BYTES) {
+                    put_be64(jbuf + 0,  ih.t_us);
+                    put_be64(jbuf + 8,  ih.fb_ts);
+                    put_be32(jbuf + 16, ih.eye);
+                    put_be32(jbuf + 20, ih.w);
+                    put_be32(jbuf + 24, ih.h);
+                    put_be32(jbuf + 28, STEREO_FMT_JPEG);
+                    (void)send_record("FRAM", jbuf, STEREO_FRAM_HEAD + (uint32_t)jpg_len);
+                    continue;
+                }
+            }
+
             put_be64(buf + 0,  ih.t_us);
             put_be64(buf + 8,  ih.fb_ts);
             put_be32(buf + 16, ih.eye);
@@ -190,6 +218,7 @@ static void *ipc_thread(void *arg) {
         }
         close(c);
     }
+    free(jbuf);
     free(buf);
     return NULL;
 }
@@ -294,6 +323,11 @@ int main(void) {
             if (ver == STEREO_WIRE_VERSION) {
                 if (scale != 1 && scale != 2) scale = 2;
                 if (fps < 1 || fps > 30) fps = 10;
+                uint32_t luma_only = (flags & STEREO_FLAG_LUMA_ONLY) ? 1u : 0u;
+                uint32_t use_jpeg  = (!luma_only && (flags & STEREO_FLAG_JPEG)) ? 1u : 0u;
+                uint32_t eff_flags = (luma_only ? STEREO_FLAG_LUMA_ONLY : 0u) |
+                                     (use_jpeg  ? STEREO_FLAG_JPEG      : 0u);
+                __atomic_store_n(&g_use_jpeg, use_jpeg, __ATOMIC_RELEASE);
 
                 pthread_mutex_lock(&g_tx_mu);
                 g_client_fd = c;
@@ -303,11 +337,11 @@ int main(void) {
                 put_be32(info + 0, STEREO_WIRE_VERSION);
                 put_be32(info + 4, scale);
                 put_be32(info + 8, fps);
-                put_be32(info + 12, flags);
+                put_be32(info + 12, eff_flags);
                 (void)send_record("INFO", info, sizeof info);
 
                 (void)ensure_media_server_armed();
-                set_capture(1, scale, fps, flags & STEREO_FLAG_LUMA_ONLY);
+                set_capture(1, scale, fps, luma_only);
                 write_status("green", "Streaming", scale == 1 ? "1280x720 stereo + 100Hz IMU" : "640x360 stereo + 100Hz IMU");
 
                 /* Receive MSH3 3D world mesh updates or QUIT until client disconnects */
@@ -375,6 +409,7 @@ int main(void) {
                     __atomic_store_n(&g_ctrl->hud_active, 0u, __ATOMIC_RELEASE);
                     __atomic_store_n(&g_ctrl->cam2_valid, 0u, __ATOMIC_RELEASE);
                 }
+                __atomic_store_n(&g_use_jpeg, 0u, __ATOMIC_RELEASE);
                 set_capture(0, scale, fps, 0);
                 pthread_mutex_lock(&g_tx_mu);
                 g_client_fd = -1;
