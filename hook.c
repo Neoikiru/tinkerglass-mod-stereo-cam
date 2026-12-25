@@ -220,6 +220,55 @@ static void nv12_line(uint8_t *va, uint32_t st, uint32_t uvs, uint32_t uvo,
     }
 }
 
+/* Clipped Bresenham line drawer on NV12 strictly inside [cx0, cx1) x [cy0, cy1) */
+static void nv12_line_clip(uint8_t *va, uint32_t st, uint32_t uvs, uint32_t uvo,
+                           int cx0, int cy0, int cx1, int cy1,
+                           int x0, int y0, int x1, int y1,
+                           uint8_t Y, uint8_t U, uint8_t V) {
+    int bx0 = cx0, by0 = cy0, bx1 = cx1 - 2, by1 = cy1 - 2;
+    if (bx0 > bx1 || by0 > by1) return;
+    float t0 = 0.0f, t1 = 1.0f;
+    float dx = (float)(x1 - x0), dy = (float)(y1 - y0);
+    float p[4] = { -dx, dx, -dy, dy };
+    float q[4] = { (float)(x0 - bx0), (float)(bx1 - x0), (float)(y0 - by0), (float)(by1 - y0) };
+    for (int i = 0; i < 4; i++) {
+        if (p[i] == 0.0f) {
+            if (q[i] < 0.0f) return;
+        } else {
+            float r = q[i] / p[i];
+            if (p[i] < 0.0f) {
+                if (r > t1) return;
+                if (r > t0) t0 = r;
+            } else {
+                if (r < t0) return;
+                if (r < t1) t1 = r;
+            }
+        }
+    }
+    int ix0 = (int)lroundf((float)x0 + t0 * dx);
+    int iy0 = (int)lroundf((float)y0 + t0 * dy);
+    int ix1 = (int)lroundf((float)x0 + t1 * dx);
+    int iy1 = (int)lroundf((float)y0 + t1 * dy);
+    int adx = abs(ix1 - ix0), sx = ix0 < ix1 ? 1 : -1;
+    int ady = -abs(iy1 - iy0), sy = iy0 < iy1 ? 1 : -1;
+    int err = adx + ady;
+    int steps = 0;
+    for (;;) {
+        if (ix0 >= cx0 && ix0 + 1 < cx1 && iy0 >= cy0 && iy0 + 1 < cy1) {
+            va[(size_t)iy0 * st + ix0] = Y;
+            va[(size_t)iy0 * st + ix0 + 1] = Y;
+            va[(size_t)(iy0 + 1) * st + ix0] = Y;
+            uint8_t *uv = va + uvo + (size_t)(iy0 >> 1) * uvs + (ix0 & ~1);
+            uv[0] = U;
+            uv[1] = V;
+        }
+        if ((ix0 == ix1 && iy0 == iy1) || ++steps > 600) break;
+        int e2 = err * 2;
+        if (e2 >= ady) { err += ady; ix0 += sx; }
+        if (e2 <= adx) { err += adx; iy0 += sy; }
+    }
+}
+
 static void mat3_mul(const float A[9], const float B[9], float C[9]) {
     for (int r = 0; r < 3; r++)
         for (int c = 0; c < 3; c++)
@@ -243,80 +292,14 @@ static void quat_to_rot3(float qw, float qx, float qy, float qz, float R[9]) {
 
 static void draw_stereo_hud_nv12(uint8_t *va, uint32_t w, uint32_t h,
                                  uint32_t st, uint32_t uvs, uint32_t uvo, uint32_t eye) {
-    if (!g_ctrl || !__atomic_load_n(&g_ctrl->hud_active, __ATOMIC_ACQUIRE)) return;
-
-    /* Lock-free seqlock read of live 100 Hz on-device IMU quaternion (<5 ms rotational latency!) */
-    float qw = 1.0f, qx = 0.0f, qy = 0.0f, qz = 0.0f;
-    for (int tries = 0; tries < 4; tries++) {
-        uint32_t s1 = __atomic_load_n(&g_ctrl->imu_seq, __ATOMIC_ACQUIRE);
-        if (s1 & 1u) continue;
-        qw = g_ctrl->imu_qw; qx = g_ctrl->imu_qx; qy = g_ctrl->imu_qy; qz = g_ctrl->imu_qz;
-        uint32_t s2 = __atomic_load_n(&g_ctrl->imu_seq, __ATOMIC_ACQUIRE);
-        if (s1 == s2) break;
-    }
-
-    /* Read from frozen front buffer (double-buffered -> zero mid-frame breaks or blinking!) */
-    uint32_t front = __atomic_load_n(&g_ctrl->hud_front, __ATOMIC_ACQUIRE) & 1u;
-    uint16_t ne = g_ctrl->hud_slot[front].n_edges;
-    if (ne > STEREO_MAX_EDGES) ne = STEREO_MAX_EDGES;
-    float fx = g_ctrl->hud_slot[front].fx, fy = g_ctrl->hud_slot[front].fy;
-    float cx = g_ctrl->hud_slot[front].cx, cy = g_ctrl->hud_slot[front].cy;
-    float base_off = (eye == 1u) ? g_ctrl->hud_slot[front].baseline_m : 0.0f;
-    float tw[3] = { g_ctrl->hud_slot[front].t_wc[0], g_ctrl->hud_slot[front].t_wc[1], g_ctrl->hud_slot[front].t_wc[2] };
-    float R_ref[9];
-    memcpy(R_ref, g_ctrl->hud_slot[front].R_imu_ref, sizeof R_ref);
-    uint8_t pct = g_ctrl->hud_slot[front].hud_pct;
-    uint8_t mm  = g_ctrl->hud_slot[front].minimap_corner;
-    char txt[60];
-    memcpy(txt, g_ctrl->hud_slot[front].hud_text, sizeof txt);
-    txt[59] = '\0';
-
-    /* Compute live R_wc = P_imu_to_cam * (R_ref * R_imu) * P_imu_to_cam^T, then R_cw = R_wc^T */
-    static const float P_ic[9]  = { 0, 1, 0,  0, 0, 1,  1, 0, 0 };
-    static const float P_ict[9] = { 0, 0, 1,  1, 0, 0,  0, 1, 0 };
-    float R_imu[9], R_wi[9], tmp[9], R_wc[9];
-    quat_to_rot3(qw, qx, qy, qz, R_imu);
-    mat3_mul(R_ref, R_imu, R_wi);
-    mat3_mul(P_ic, R_wi, tmp);
-    mat3_mul(tmp, P_ict, R_wc);
-    float R00 = R_wc[0], R01 = R_wc[3], R02 = R_wc[6];
-    float R10 = R_wc[1], R11 = R_wc[4], R12 = R_wc[7];
-    float R20 = R_wc[2], R21 = R_wc[5], R22 = R_wc[8];
+    if (!g_ctrl) return;
+    uint32_t hud_on  = __atomic_load_n(&g_ctrl->hud_active, __ATOMIC_ACQUIRE);
+    uint32_t mmap_on = __atomic_load_n(&g_ctrl->mmap_active, __ATOMIC_ACQUIRE);
+    if (!hud_on && !mmap_on) return;
 
     int aw = (w >= 928u) ? 928 : (int)w;
     int ah = (int)h;
-    const float Z_NEAR = 0.25f;
 
-    /* If calibrated raw per-eye matrices (CAM2) were provided, project directly into the
-     * exact raw Left/Right NV12 camera frames (fixes 19+ px stereo disparity / depth float!). */
-    int use_cam2 = (__atomic_load_n(&g_ctrl->cam2_valid, __ATOMIC_ACQUIRE) != 0 && eye < 2u);
-    float c_fx = fx, c_fy = fy, c_cx = cx, c_cy = cy;
-    float cR[9] = { 1,0,0, 0,1,0, 0,0,1 };
-    float ct[3] = { -base_off, 0.0f, 0.0f };
-    if (use_cam2) {
-        c_fx = g_ctrl->cam2[eye].fx;
-        c_fy = g_ctrl->cam2[eye].fy;
-        c_cx = g_ctrl->cam2[eye].cx;
-        c_cy = g_ctrl->cam2[eye].cy;
-        memcpy(cR, g_ctrl->cam2[eye].R, sizeof cR);
-        memcpy(ct, g_ctrl->cam2[eye].t, sizeof ct);
-    }
-
-    /* Translucent dark shaded backdrop behind the active minimap corner (before edges) */
-    if (mm >= 1u && mm <= 4u) {
-        int mx0 = 0, my0 = 0, mx1 = 0, my1 = 0;
-        switch (mm) {
-        case 1u: mx0 = 20;       my0 = 70;       mx1 = 240;     my1 = 260;     break; /* tl */
-        case 2u: mx0 = aw - 240; my0 = 70;       mx1 = aw - 20; my1 = 260;     break; /* tr */
-        case 3u: mx0 = 20;       my0 = ah - 210; mx1 = 240;     my1 = ah - 20; break; /* bl */
-        case 4u: mx0 = aw - 240; my0 = ah - 210; mx1 = aw - 20; my1 = ah - 20; break; /* br */
-        default: break;
-        }
-        nv12_darken_rect(va, st, aw, ah, mx0, my0, mx1, my1);
-        nv12_box(va, st, uvs, uvo, aw, ah, mx0, my0, mx1, my1, 1, 128, 128, 128);
-    }
-
-    /* On-device 60 Hz 3D->2D projection of all smooth world-locked mesh edges! */
     static const uint8_t PAL[5][3] = {
         { 215, 220,  40 }, /* 0: Quest Cyan */
         { 195,  45, 195 }, /* 1: Warm Amber */
@@ -324,58 +307,200 @@ static void draw_stereo_hud_nv12(uint8_t *va, uint32_t w, uint32_t h,
         { 210,  50,  55 }, /* 3: Bright Lime Green */
         { 240, 128, 128 }, /* 4: Crisp White */
     };
-    for (uint16_t i = 0; i < ne; i++) {
-        const stereo_edge3d_t e = g_ctrl->hud_slot[front].edges[i];
-        float ax = e.ax_mm * 0.001f - tw[0], ay = e.ay_mm * 0.001f - tw[1], az = e.az_mm * 0.001f - tw[2];
-        float bx = e.bx_mm * 0.001f - tw[0], by = e.by_mm * 0.001f - tw[1], bz = e.bz_mm * 0.001f - tw[2];
 
-        float arx = R00 * ax + R01 * ay + R02 * az;
-        float ary = R10 * ax + R11 * ay + R12 * az;
-        float arz = R20 * ax + R21 * ay + R22 * az;
+    uint8_t pct = 0;
+    char txt[60];
+    txt[0] = '\0';
 
-        float brx = R00 * bx + R01 * by + R02 * bz;
-        float bry = R10 * bx + R11 * by + R12 * bz;
-        float brz = R20 * bx + R21 * by + R22 * bz;
-
-        float acx = cR[0] * arx + cR[1] * ary + cR[2] * arz + ct[0];
-        float acy = cR[3] * arx + cR[4] * ary + cR[5] * arz + ct[1];
-        float acz = cR[6] * arx + cR[7] * ary + cR[8] * arz + ct[2];
-
-        float bcx = cR[0] * brx + cR[1] * bry + cR[2] * brz + ct[0];
-        float bcy = cR[3] * brx + cR[4] * bry + cR[5] * brz + ct[1];
-        float bcz = cR[6] * brx + cR[7] * bry + cR[8] * brz + ct[2];
-
-        if (acz < Z_NEAR && bcz < Z_NEAR) continue;
-        if (acz < Z_NEAR) {
-            float t = (Z_NEAR - acz) / (bcz - acz);
-            acx += t * (bcx - acx); acy += t * (bcy - acy); acz = Z_NEAR;
-        } else if (bcz < Z_NEAR) {
-            float t = (Z_NEAR - bcz) / (acz - bcz);
-            bcx += t * (acx - bcx); bcy += t * (acy - bcy); bcz = Z_NEAR;
+    /* 1. Draw all MSH3 world 3D edges (room mesh + 3D center crosshair) first */
+    if (hud_on) {
+        /* Lock-free seqlock read of live 100 Hz on-device IMU quaternion (<5 ms rotational latency!) */
+        float qw = 1.0f, qx = 0.0f, qy = 0.0f, qz = 0.0f;
+        for (int tries = 0; tries < 4; tries++) {
+            uint32_t s1 = __atomic_load_n(&g_ctrl->imu_seq, __ATOMIC_ACQUIRE);
+            if (s1 & 1u) continue;
+            qw = g_ctrl->imu_qw; qx = g_ctrl->imu_qx; qy = g_ctrl->imu_qy; qz = g_ctrl->imu_qz;
+            uint32_t s2 = __atomic_load_n(&g_ctrl->imu_seq, __ATOMIC_ACQUIRE);
+            if (s1 == s2) break;
         }
 
-        int x0 = (int)(c_fx * (acx / acz) + c_cx);
-        int y0 = (int)(c_fy * (acy / acz) + c_cy);
-        int x1 = (int)(c_fx * (bcx / bcz) + c_cx);
-        int y1 = (int)(c_fy * (bcy / bcz) + c_cy);
+        /* Read from frozen front buffer (double-buffered -> zero mid-frame breaks or blinking!) */
+        uint32_t front = __atomic_load_n(&g_ctrl->hud_front, __ATOMIC_ACQUIRE) & 1u;
+        uint16_t ne = g_ctrl->hud_slot[front].n_edges;
+        if (ne > STEREO_MAX_EDGES) ne = STEREO_MAX_EDGES;
+        float fx = g_ctrl->hud_slot[front].fx, fy = g_ctrl->hud_slot[front].fy;
+        float cx = g_ctrl->hud_slot[front].cx, cy = g_ctrl->hud_slot[front].cy;
+        float base_off = (eye == 1u) ? g_ctrl->hud_slot[front].baseline_m : 0.0f;
+        float tw[3] = { g_ctrl->hud_slot[front].t_wc[0], g_ctrl->hud_slot[front].t_wc[1], g_ctrl->hud_slot[front].t_wc[2] };
+        float R_ref[9];
+        memcpy(R_ref, g_ctrl->hud_slot[front].R_imu_ref, sizeof R_ref);
+        pct = g_ctrl->hud_slot[front].hud_pct;
+        memcpy(txt, g_ctrl->hud_slot[front].hud_text, sizeof txt);
+        txt[59] = '\0';
 
-        if ((x0 < -40 && x1 < -40) || (x0 > aw + 40 && x1 > aw + 40) ||
-            (y0 < -40 && y1 < -40) || (y0 > ah + 40 && y1 > ah + 40))
-            continue;
+        /* Compute live R_wc = P_imu_to_cam * (R_ref * R_imu) * P_imu_to_cam^T, then R_cw = R_wc^T */
+        static const float P_ic[9]  = { 0, 1, 0,  0, 0, 1,  1, 0, 0 };
+        static const float P_ict[9] = { 0, 0, 1,  1, 0, 0,  0, 1, 0 };
+        float R_imu[9], R_wi[9], tmp[9], R_wc[9];
+        quat_to_rot3(qw, qx, qy, qz, R_imu);
+        mat3_mul(R_ref, R_imu, R_wi);
+        mat3_mul(P_ic, R_wi, tmp);
+        mat3_mul(tmp, P_ict, R_wc);
+        float R00 = R_wc[0], R01 = R_wc[3], R02 = R_wc[6];
+        float R10 = R_wc[1], R11 = R_wc[4], R12 = R_wc[7];
+        float R20 = R_wc[2], R21 = R_wc[5], R22 = R_wc[8];
 
-        const uint8_t *col = PAL[e.col < 5u ? e.col : 1u];
-        nv12_line(va, st, uvs, uvo, aw, ah, x0, y0, x1, y1, col[0], col[1], col[2]);
+        const float Z_NEAR = 0.25f;
+
+        /* If calibrated raw per-eye matrices (CAM2) were provided, project directly into the
+         * exact raw Left/Right NV12 camera frames (fixes 19+ px stereo disparity / depth float!). */
+        int use_cam2 = (__atomic_load_n(&g_ctrl->cam2_valid, __ATOMIC_ACQUIRE) != 0 && eye < 2u);
+        float c_fx = fx, c_fy = fy, c_cx = cx, c_cy = cy;
+        float cR[9] = { 1,0,0, 0,1,0, 0,0,1 };
+        float ct[3] = { -base_off, 0.0f, 0.0f };
+        if (use_cam2) {
+            c_fx = g_ctrl->cam2[eye].fx;
+            c_fy = g_ctrl->cam2[eye].fy;
+            c_cx = g_ctrl->cam2[eye].cx;
+            c_cy = g_ctrl->cam2[eye].cy;
+            memcpy(cR, g_ctrl->cam2[eye].R, sizeof cR);
+            memcpy(ct, g_ctrl->cam2[eye].t, sizeof ct);
+        }
+
+        /* On-device 60 Hz 3D->2D projection of all smooth world-locked mesh edges! */
+        for (uint16_t i = 0; i < ne; i++) {
+            const stereo_edge3d_t e = g_ctrl->hud_slot[front].edges[i];
+            float ax = e.ax_mm * 0.001f - tw[0], ay = e.ay_mm * 0.001f - tw[1], az = e.az_mm * 0.001f - tw[2];
+            float bx = e.bx_mm * 0.001f - tw[0], by = e.by_mm * 0.001f - tw[1], bz = e.bz_mm * 0.001f - tw[2];
+
+            float arx = R00 * ax + R01 * ay + R02 * az;
+            float ary = R10 * ax + R11 * ay + R12 * az;
+            float arz = R20 * ax + R21 * ay + R22 * az;
+
+            float brx = R00 * bx + R01 * by + R02 * bz;
+            float bry = R10 * bx + R11 * by + R12 * bz;
+            float brz = R20 * bx + R21 * by + R22 * bz;
+
+            float acx = cR[0] * arx + cR[1] * ary + cR[2] * arz + ct[0];
+            float acy = cR[3] * arx + cR[4] * ary + cR[5] * arz + ct[1];
+            float acz = cR[6] * arx + cR[7] * ary + cR[8] * arz + ct[2];
+
+            float bcx = cR[0] * brx + cR[1] * bry + cR[2] * brz + ct[0];
+            float bcy = cR[3] * brx + cR[4] * bry + cR[5] * brz + ct[1];
+            float bcz = cR[6] * brx + cR[7] * bry + cR[8] * brz + ct[2];
+
+            if (acz < Z_NEAR && bcz < Z_NEAR) continue;
+            if (acz < Z_NEAR) {
+                float t = (Z_NEAR - acz) / (bcz - acz);
+                acx += t * (bcx - acx); acy += t * (bcy - acy); acz = Z_NEAR;
+            } else if (bcz < Z_NEAR) {
+                float t = (Z_NEAR - bcz) / (acz - bcz);
+                bcx += t * (acx - bcx); bcy += t * (acy - bcy); bcz = Z_NEAR;
+            }
+
+            int x0 = (int)(c_fx * (acx / acz) + c_cx);
+            int y0 = (int)(c_fy * (acy / acz) + c_cy);
+            int x1 = (int)(c_fx * (bcx / bcz) + c_cx);
+            int y1 = (int)(c_fy * (bcy / bcz) + c_cy);
+
+            if ((x0 < -40 && x1 < -40) || (x0 > aw + 40 && x1 > aw + 40) ||
+                (y0 < -40 && y1 < -40) || (y0 > ah + 40 && y1 > ah + 40))
+                continue;
+
+            const uint8_t *col = PAL[e.col < 5u ? e.col : 1u];
+            nv12_line(va, st, uvs, uvo, aw, ah, x0, y0, x1, y1, col[0], col[1], col[2]);
+        }
+    }
+
+    /* 2. Draw 2D translucent dark minimap backdrop ON TOP of room mesh,
+     * 3. Then draw 60 Hz on-device rotating minimap edges + "You Are Here" arrow ON TOP! */
+    if (mmap_on) {
+        uint8_t mm = __atomic_load_n(&g_ctrl->mmap_corner, __ATOMIC_ACQUIRE);
+        if (mm >= 1u && mm <= 4u) {
+            int mx0 = 0, my0 = 0, mx1 = 0, my1 = 0;
+            switch (mm) {
+            case 1u: mx0 = 20;       my0 = 70;       mx1 = 240;     my1 = 260;     break; /* tl */
+            case 2u: mx0 = aw - 240; my0 = 70;       mx1 = aw - 20; my1 = 260;     break; /* tr */
+            case 3u: mx0 = 20;       my0 = ah - 210; mx1 = 240;     my1 = ah - 20; break; /* bl */
+            case 4u: mx0 = aw - 240; my0 = ah - 210; mx1 = aw - 20; my1 = ah - 20; break; /* br */
+            default: break;
+            }
+            nv12_darken_rect(va, st, aw, ah, mx0, my0, mx1, my1);
+            nv12_box(va, st, uvs, uvo, aw, ah, mx0, my0, mx1, my1, 1, 128, 128, 128);
+
+            uint32_t mfront = __atomic_load_n(&g_ctrl->mmap_front, __ATOMIC_ACQUIRE) & 1u;
+            uint16_t mne = g_ctrl->mmap_slot[mfront].n_edges;
+            if (mne > STEREO_MAX_MMAP_EDGES) mne = STEREO_MAX_MMAP_EDGES;
+
+            float yaw   = (float)((now_us() % 12566370ULL) * 5.0e-7);
+            float pitch = 0.48f;
+            float cyw = cosf(yaw), syw = sinf(yaw);
+            float cp  = cosf(pitch), sp = sinf(pitch);
+            float scale = 82.0f;
+            float mcx = 0.5f * (float)(mx0 + mx1);
+            float mcy = 0.5f * (float)(my0 + my1);
+            int cx0 = mx0 + 2, cy0 = my0 + 2, cx1 = mx1 - 2, cy1 = my1 - 2;
+
+            for (uint16_t i = 0; i < mne; i++) {
+                const stereo_edge3d_t e = g_ctrl->mmap_slot[mfront].edges[i];
+                float ax = e.ax_mm * 0.0001f, ay = e.ay_mm * 0.0001f, az = e.az_mm * 0.0001f;
+                float bx = e.bx_mm * 0.0001f, by = e.by_mm * 0.0001f, bz = e.bz_mm * 0.0001f;
+
+                float axr =  ax * cyw + az * syw;
+                float azr = -ax * syw + az * cyw;
+                float bxr =  bx * cyw + bz * syw;
+                float bzr = -bx * syw + bz * cyw;
+
+                int x0 = (int)lroundf(mcx + axr * scale);
+                int y0 = (int)lroundf(mcy + (ay * cp - azr * sp) * scale);
+                int x1 = (int)lroundf(mcx + bxr * scale);
+                int y1 = (int)lroundf(mcy + (by * cp - bzr * sp) * scale);
+
+                const uint8_t *col = PAL[e.col < 5u ? e.col : 0u];
+                nv12_line_clip(va, st, uvs, uvo, cx0, cy0, cx1, cy1, x0, y0, x1, y1, col[0], col[1], col[2]);
+            }
+
+            /* Bright magenta (col = 2) 4-edge "You Are Here" arrow */
+            float mpos[4];
+            memcpy(mpos, g_ctrl->mmap_pos, sizeof mpos);
+            float ux = mpos[0], uy = mpos[1], uz = mpos[2], uyaw = mpos[3];
+            float fx = sinf(uyaw), fz = cosf(uyaw);
+            float rx = cosf(uyaw), rz = -sinf(uyaw);
+
+            float pts[4][3] = {
+                { ux,                           uy, uz                           }, /* 0: tail */
+                { ux + 0.16f * fx,              uy, uz + 0.16f * fz              }, /* 1: tip  */
+                { ux + 0.08f * fx - 0.08f * rx, uy, uz + 0.08f * fz - 0.08f * rz }, /* 2: left wing */
+                { ux + 0.08f * fx + 0.08f * rx, uy, uz + 0.08f * fz + 0.08f * rz }, /* 3: right wing */
+            };
+            int sx[4], sy[4];
+            for (int k = 0; k < 4; k++) {
+                float pxr =  pts[k][0] * cyw + pts[k][2] * syw;
+                float pzr = -pts[k][0] * syw + pts[k][2] * cyw;
+                sx[k] = (int)lroundf(mcx + pxr * scale);
+                sy[k] = (int)lroundf(mcy + (pts[k][1] * cp - pzr * sp) * scale);
+            }
+            static const int a_edges[4][2] = { {0, 1}, {1, 2}, {1, 3}, {2, 3} };
+            const uint8_t *mcol = PAL[2];
+            for (int k = 0; k < 4; k++) {
+                int a = a_edges[k][0], b = a_edges[k][1];
+                nv12_line_clip(va, st, uvs, uvo, cx0, cy0, cx1, cy1,
+                               sx[a], sy[a], sx[b], sy[b], mcol[0], mcol[1], mcol[2]);
+            }
+        }
     }
 
     /* Clean static top stats bar */
-    int px0 = 140, px1 = aw - 140;
-    nv12_rect(va, st, uvs, uvo, aw, ah, px0, 14, px1, 56, 24, 128, 128);
-    nv12_box(va, st, uvs, uvo, aw, ah, px0, 14, px1, 56, 1, 180, 128, 128);
-    int bx0 = px0 + 10, bx1 = px1 - 10;
-    int fw = ((bx1 - bx0) * (pct > 100 ? 100 : pct)) / 100;
-    nv12_rect(va, st, uvs, uvo, aw, ah, bx0, 44, bx1, 51, 50, 128, 128);
-    if (fw > 0) nv12_rect(va, st, uvs, uvo, aw, ah, bx0, 44, bx0 + fw, 51, 185, 220, 40);
-    nv12_text(va, st, uvs, uvo, aw, ah, bx0 + 4, 22, 2, txt);
+    if (hud_on) {
+        int px0 = 140, px1 = aw - 140;
+        nv12_rect(va, st, uvs, uvo, aw, ah, px0, 14, px1, 56, 24, 128, 128);
+        nv12_box(va, st, uvs, uvo, aw, ah, px0, 14, px1, 56, 1, 180, 128, 128);
+        int bx0 = px0 + 10, bx1 = px1 - 10;
+        int fw = ((bx1 - bx0) * (pct > 100 ? 100 : pct)) / 100;
+        nv12_rect(va, st, uvs, uvo, aw, ah, bx0, 44, bx1, 51, 50, 128, 128);
+        if (fw > 0) nv12_rect(va, st, uvs, uvo, aw, ah, bx0, 44, bx0 + fw, 51, 185, 220, 40);
+        nv12_text(va, st, uvs, uvo, aw, ah, bx0 + 4, 22, 2, txt);
+    }
 }
 
 static int write_all(int fd, const void *buf, size_t n) {
@@ -595,7 +720,8 @@ static int hook_push(void *h, uint8_t plane, void *frame_ptr) {
         g_next_fb_ts = (g_next_fb_ts + period > fts + 8000ULL) ? (g_next_fb_ts + period) : (fts + period);
         take = true;
     }
-    bool hud_on = g_ctrl && __atomic_load_n(&g_ctrl->hud_active, __ATOMIC_ACQUIRE) != 0;
+    bool hud_on = g_ctrl && (__atomic_load_n(&g_ctrl->hud_active, __ATOMIC_ACQUIRE) != 0 ||
+                             __atomic_load_n(&g_ctrl->mmap_active, __ATOMIC_ACQUIRE) != 0);
     if (!take && !hud_on) {
         pthread_mutex_unlock(&g_mu);
         return real_push(h, plane, frame_ptr);

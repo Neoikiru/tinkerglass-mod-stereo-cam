@@ -7,6 +7,10 @@
  *   PC -> goggles:
  *     HELO  u32be version(1), u32be scale(0=cfg,1=1280x720,2=640x360),
  *           u32be fps(0=cfg,1..30), u32be flags(bit0=luma_only,bit1=jpeg,bit2=cfg_mode)
+ *     CAM2  2 eyes * (fx,fy,cx,cy,R[9],t[3]) = 32 x f32le (128 B)
+ *     MSH3  u16be n_edges, u8 pct, u8 minimap_corner, char text[60], 17 x f32le, n_edges x edge3d
+ *     MMAP  u16be n_edges, u8 corner(0..4), u8 pad, n_edges x edge3d (normalized [-10000..+10000])
+ *     MPOS  4 x f32le (ux, uy, uz in [-1..+1], uyaw in rad)
  *     QUIT  (empty)
  *
  *   goggles -> PC:
@@ -40,12 +44,17 @@
 #define STEREO_INFO_BODY 16u
 #define STEREO_IMUS_BODY 32u
 #define STEREO_FRAM_HEAD  32u
-#define STEREO_MAX_EDGES  2560u
+#define STEREO_MAX_EDGES      2560u
+#define STEREO_MAX_MMAP_EDGES 1024u
 /* MSH3 body: n_edges(2) pct(1) minimap_corner(1: 0=off,1=tl,2=tr,3=bl,4=br) text(60)
  *            + fx,fy,cx,cy,baseline(20) + t_wc(12) + R_imu_ref(36) = 132 B + edges(n*14) */
-#define STEREO_MSH3_HEAD  132u
+#define STEREO_MSH3_HEAD      132u
+/* MMAP body: n_edges(2) corner(1: 0=off,1=tl,2=tr,3=bl,4=br) pad(1) + edges(n*14) */
+#define STEREO_MMAP_HEAD      4u
+/* MPOS body: ux, uy, uz (normalized [-1..+1]), uyaw (rad) = 4 floats = 16 bytes */
+#define STEREO_MPOS_BODY      16u
 /* CAM2 body: 2 eyes * (fx, fy, cx, cy, R[9], t[3]) = 32 floats = 128 bytes */
-#define STEREO_CAM2_BODY  128u
+#define STEREO_CAM2_BODY      128u
 
 /* Max single eye frame: 1280 * 720 * 3/2 = 1,382,400 bytes + headers */
 #define STEREO_MAX_FRAME_BYTES (1280u * 720u * 3u / 2u)
@@ -95,6 +104,16 @@ typedef struct {
         float    R_imu_ref[9];
         stereo_edge3d_t edges[STEREO_MAX_EDGES];
     } hud_slot[2];
+
+    /* Double-buffered on-device rotating 3D minimap (1 Hz PC updates -> 60 Hz rotation) */
+    uint32_t mmap_active;
+    uint32_t mmap_front;
+    uint8_t  mmap_corner;
+    float    mmap_pos[4]; /* ux, uy, uz, uyaw */
+    struct {
+        uint16_t n_edges;
+        stereo_edge3d_t edges[STEREO_MAX_MMAP_EDGES];
+    } mmap_slot[2];
 } stereo_ctrl_t;
 
 typedef struct {

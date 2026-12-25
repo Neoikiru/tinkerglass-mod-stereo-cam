@@ -566,6 +566,23 @@ int main(void) {
                             __atomic_store_n(&g_ctrl->hud_front, back, __ATOMIC_RELEASE);
                             __atomic_store_n(&g_ctrl->hud_active, 1u, __ATOMIC_RELEASE);
                         }
+                    } else if (memcmp(qh + 4, "MMAP", 4) == 0 && blen >= STEREO_MMAP_HEAD && blen <= msh_cap) {
+                        if (recv_all(c, msh_buf, blen) < 0) break;
+                        uint16_t ne = (uint16_t)((msh_buf[0] << 8) | msh_buf[1]);
+                        uint8_t corner = msh_buf[2];
+                        if (corner > 4u) corner = 0u;
+                        uint32_t expect = STEREO_MMAP_HEAD + (uint32_t)ne * (uint32_t)sizeof(stereo_edge3d_t);
+                        if (ne <= STEREO_MAX_MMAP_EDGES && blen == expect && g_ctrl) {
+                            uint32_t back = 1u - (__atomic_load_n(&g_ctrl->mmap_front, __ATOMIC_RELAXED) & 1u);
+                            g_ctrl->mmap_slot[back].n_edges = ne;
+                            if (ne) memcpy(g_ctrl->mmap_slot[back].edges, msh_buf + STEREO_MMAP_HEAD, ne * sizeof(stereo_edge3d_t));
+                            __atomic_store_n(&g_ctrl->mmap_corner, corner, __ATOMIC_RELAXED);
+                            __atomic_store_n(&g_ctrl->mmap_front, back, __ATOMIC_RELEASE);
+                            __atomic_store_n(&g_ctrl->mmap_active, (corner != 0u && ne > 0u) ? 1u : 0u, __ATOMIC_RELEASE);
+                        }
+                    } else if (memcmp(qh + 4, "MPOS", 4) == 0 && blen == STEREO_MPOS_BODY) {
+                        if (recv_all(c, msh_buf, blen) < 0) break;
+                        if (g_ctrl) memcpy(g_ctrl->mmap_pos, msh_buf, STEREO_MPOS_BODY);
                     } else if (blen > 0) {
                         uint8_t skip[256];
                         while (blen > 0) {
@@ -580,6 +597,7 @@ int main(void) {
 
                 if (g_ctrl) {
                     __atomic_store_n(&g_ctrl->hud_active, 0u, __ATOMIC_RELEASE);
+                    __atomic_store_n(&g_ctrl->mmap_active, 0u, __ATOMIC_RELEASE);
                     __atomic_store_n(&g_ctrl->cam2_valid, 0u, __ATOMIC_RELEASE);
                 }
                 __atomic_store_n(&g_use_jpeg, 0u, __ATOMIC_RELEASE);
@@ -593,7 +611,10 @@ int main(void) {
         close(c);
     }
 
-    if (g_ctrl) __atomic_store_n(&g_ctrl->hud_active, 0u, __ATOMIC_RELEASE);
+    if (g_ctrl) {
+        __atomic_store_n(&g_ctrl->hud_active, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_ctrl->mmap_active, 0u, __ATOMIC_RELEASE);
+    }
     set_capture(0, 2, 10, 0);
     shutdown(tcp_srv, SHUT_RDWR);
     shutdown(ipc_srv, SHUT_RDWR);
