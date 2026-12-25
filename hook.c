@@ -290,6 +290,16 @@ static void quat_to_rot3(float qw, float qx, float qy, float qz, float R[9]) {
     R[6] = 2.0f * (x * z - y * w);        R[7] = 2.0f * (y * z + x * w);        R[8] = 1.0f - 2.0f * (x * x + y * y);
 }
 
+static float fast_sinf(float x) {
+    const float PI = 3.14159265f, TWO_PI = 6.28318531f;
+    while (x >  PI) x -= TWO_PI;
+    while (x < -PI) x += TWO_PI;
+    float y = (1.27323954f * x) - (0.405284735f * x * (x < 0.0f ? -x : x));
+    return 0.225f * (y * (y < 0.0f ? -y : y) - y) + y;
+}
+static float fast_cosf(float x) { return fast_sinf(x + 1.57079633f); }
+static int fast_roundi(float x) { return (int)(x + (x >= 0.0f ? 0.5f : -0.5f)); }
+
 static void draw_stereo_hud_nv12(uint8_t *va, uint32_t w, uint32_t h,
                                  uint32_t st, uint32_t uvs, uint32_t uvo, uint32_t eye) {
     if (!g_ctrl) return;
@@ -433,9 +443,8 @@ static void draw_stereo_hud_nv12(uint8_t *va, uint32_t w, uint32_t h,
             if (mne > STEREO_MAX_MMAP_EDGES) mne = STEREO_MAX_MMAP_EDGES;
 
             float yaw   = (float)((now_us() % 12566370ULL) * 5.0e-7);
-            float pitch = 0.48f;
-            float cyw = cosf(yaw), syw = sinf(yaw);
-            float cp  = cosf(pitch), sp = sinf(pitch);
+            float cyw = fast_cosf(yaw), syw = fast_sinf(yaw);
+            const float cp = 0.8869949f, sp = 0.4617792f; /* cos/sin(0.48 rad) */
             float scale = 82.0f;
             float mcx = 0.5f * (float)(mx0 + mx1);
             float mcy = 0.5f * (float)(my0 + my1);
@@ -451,10 +460,10 @@ static void draw_stereo_hud_nv12(uint8_t *va, uint32_t w, uint32_t h,
                 float bxr =  bx * cyw + bz * syw;
                 float bzr = -bx * syw + bz * cyw;
 
-                int x0 = (int)lroundf(mcx + axr * scale);
-                int y0 = (int)lroundf(mcy + (ay * cp - azr * sp) * scale);
-                int x1 = (int)lroundf(mcx + bxr * scale);
-                int y1 = (int)lroundf(mcy + (by * cp - bzr * sp) * scale);
+                int x0 = fast_roundi(mcx + axr * scale);
+                int y0 = fast_roundi(mcy + (ay * cp - azr * sp) * scale);
+                int x1 = fast_roundi(mcx + bxr * scale);
+                int y1 = fast_roundi(mcy + (by * cp - bzr * sp) * scale);
 
                 const uint8_t *col = PAL[e.col < 5u ? e.col : 0u];
                 nv12_line_clip(va, st, uvs, uvo, cx0, cy0, cx1, cy1, x0, y0, x1, y1, col[0], col[1], col[2]);
@@ -464,8 +473,8 @@ static void draw_stereo_hud_nv12(uint8_t *va, uint32_t w, uint32_t h,
             float mpos[4];
             memcpy(mpos, g_ctrl->mmap_pos, sizeof mpos);
             float ux = mpos[0], uy = mpos[1], uz = mpos[2], uyaw = mpos[3];
-            float fx = sinf(uyaw), fz = cosf(uyaw);
-            float rx = cosf(uyaw), rz = -sinf(uyaw);
+            float fx = fast_sinf(uyaw), fz = fast_cosf(uyaw);
+            float rx = fast_cosf(uyaw), rz = -fast_sinf(uyaw);
 
             float pts[4][3] = {
                 { ux,                           uy, uz                           }, /* 0: tail */
@@ -477,8 +486,8 @@ static void draw_stereo_hud_nv12(uint8_t *va, uint32_t w, uint32_t h,
             for (int k = 0; k < 4; k++) {
                 float pxr =  pts[k][0] * cyw + pts[k][2] * syw;
                 float pzr = -pts[k][0] * syw + pts[k][2] * cyw;
-                sx[k] = (int)lroundf(mcx + pxr * scale);
-                sy[k] = (int)lroundf(mcy + (pts[k][1] * cp - pzr * sp) * scale);
+                sx[k] = fast_roundi(mcx + pxr * scale);
+                sy[k] = fast_roundi(mcy + (pts[k][1] * cp - pzr * sp) * scale);
             }
             static const int a_edges[4][2] = { {0, 1}, {1, 2}, {1, 3}, {2, 3} };
             const uint8_t *mcol = PAL[2];
