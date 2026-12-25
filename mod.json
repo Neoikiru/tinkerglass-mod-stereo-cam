@@ -12,12 +12,12 @@
   "requires": { "core.hub": "^1.0.0", "core.menu": "^1.0.0" },
   "build": {
     "preload": {
-      "src": ["hook.c"],
+      "src": ["src/hook.c"],
       "cflags": ["-U_FORTIFY_SOURCE"]
     },
     "bins": {
       "stereo_cam": {
-        "src": ["main.c", "inject.c"]
+        "src": ["src/main.c", "src/inject.c"]
       }
     }
   },
