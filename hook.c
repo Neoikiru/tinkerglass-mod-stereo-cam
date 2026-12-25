@@ -750,6 +750,7 @@ static const tg_host *g_host;
 static const tg_display_api *g_ui_disp;
 static void *volatile g_ui_root;
 static volatile int g_ui_hide;
+static volatile int g_ui_mode = 1; /* 0 = off, 1 = streaming, 2 = always */
 static char g_ui_ctrl_path[256];
 
 static int   (*g_ui_count)(void *);
@@ -845,13 +846,20 @@ static void *ui_banner_thread(void *arg) {
     int was = 0;
     for (;;) {
         usleep(250000);
+        int mode = __atomic_load_n(&g_ui_mode, __ATOMIC_ACQUIRE);
         int want = 0;
-        int fd = open(g_ui_ctrl_path, O_RDONLY | O_CLOEXEC);
-        if (fd >= 0) {
-            uint32_t active = 0;
-            if (pread(fd, &active, sizeof active, 0) == (ssize_t)sizeof active && active != 0)
-                want = 1;
-            close(fd);
+        if (mode != 0) {
+            int fd = open(g_ui_ctrl_path, O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) {
+                if (mode == 2) {
+                    want = 1; /* "always": hide whenever Stereo Cam is enabled */
+                } else {
+                    uint32_t active = 0;
+                    if (pread(fd, &active, sizeof active, 0) == (ssize_t)sizeof active && active != 0)
+                        want = 1; /* "streaming": hide while PC client is connected */
+                }
+                close(fd);
+            }
         }
         if (want == was) continue;
         __atomic_store_n(&g_ui_hide, want, __ATOMIC_RELEASE);
@@ -863,10 +871,27 @@ static void *ui_banner_thread(void *arg) {
     return NULL;
 }
 
+static void ui_reload_cfg(void) {
+    if (!g_host || !g_host->cfg_get) return;
+    char v[32] = {0};
+    int mode = 1; /* default: streaming */
+    if (g_host->cfg_get(NULL, "hide_o4_popup", v, (int)sizeof v) > 0) {
+        if (!strcmp(v, "off")) mode = 0;
+        else if (!strcmp(v, "always")) mode = 2;
+        else mode = 1;
+    }
+    __atomic_store_n(&g_ui_mode, mode, __ATOMIC_RELEASE);
+}
+
+__attribute__((visibility("default"))) void tg_mod_changed(int what) {
+    if (what & TG_CHANGED_CONFIG) ui_reload_cfg();
+}
+
 /* Preload entry point when loaded into dji_glasses. */
 __attribute__((visibility("default"))) int tg_mod_init(const tg_host *host) {
     g_host = host;
     if (!host || !host->path) return 0;
+    ui_reload_cfg();
     char run[220];
     int n = host->path(TG_PATH_KIND_RUN, NULL, run, (int)sizeof run);
     if (n <= 0 || n >= (int)sizeof run) {

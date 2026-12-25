@@ -3,7 +3,7 @@
   "sdk": "^1.1.0",
   "id": "stereo_cam",
   "name": "Stereo Cam",
-  "version": "0.7.3",
+  "version": "0.7.4",
   "summary": "Stream synced front stereo cameras (NV12/Y8) and 100 Hz IMU with CLOCK_MONOTONIC timestamps to a PC for 3D room scanning and stereo calibration.",
   "license": "AGPL-3.0-or-later",
   "platforms": { "zv902": "1.0.1600" },
@@ -58,6 +58,13 @@
       "label": "Grayscale (Y8) only",
       "default": false,
       "help": "Send Y-plane only (33% less bandwidth; ideal for SLAM/calibration)."
+    },
+    "hide_o4_popup": {
+      "type": "enum",
+      "label": "Hide O4 connection popup",
+      "options": ["streaming", "always", "off"],
+      "default": "streaming",
+      "help": "Hide DJI's 'Connection failed' toast: streaming (while PC is connected), always (whenever Stereo Cam is on), or off."
     }
   },
   "home": {
