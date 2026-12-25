@@ -165,18 +165,89 @@ static void *imu_thread(void *arg) {
     return NULL;
 }
 
-/* Thread 2: accept frames from hook.c over Unix socket and forward FRAM records to TCP client */
+typedef struct {
+    pthread_mutex_t  mu;
+    pthread_cond_t   cv;
+    pthread_t        th;
+    int              has_job;
+    int              stop;
+    stereo_ipc_hdr_t ih;
+    uint8_t         *in_buf;
+    uint8_t         *work_buf;
+    uint8_t         *jbuf;
+    nv12_jpeg_enc_t  jenc;
+} enc_worker_t;
+
+static void *enc_worker_thread(void *arg) {
+    enc_worker_t *w = (enc_worker_t *)arg;
+    for (;;) {
+        pthread_mutex_lock(&w->mu);
+        while (!w->has_job && !w->stop) {
+            pthread_cond_wait(&w->cv, &w->mu);
+        }
+        if (!w->has_job && w->stop) {
+            pthread_mutex_unlock(&w->mu);
+            break;
+        }
+        stereo_ipc_hdr_t ih = w->ih;
+        uint8_t *tmp = w->work_buf;
+        w->work_buf = w->in_buf;
+        w->in_buf = tmp;
+        w->has_job = 0;
+        pthread_mutex_unlock(&w->mu);
+
+        if (w->jbuf && __atomic_load_n(&g_use_jpeg, __ATOMIC_ACQUIRE) &&
+            ih.fmt == STEREO_FMT_NV12 &&
+            ih.data_len == ih.w * ih.h * 3u / 2u) {
+            size_t jpg_len = nv12_encode_jpeg(
+                &w->jenc, w->work_buf + STEREO_FRAM_HEAD, ih.w, ih.h,
+                w->jbuf + STEREO_FRAM_HEAD, STEREO_MAX_FRAME_BYTES);
+            if (jpg_len > 0 && jpg_len <= STEREO_MAX_FRAME_BYTES) {
+                put_be64(w->jbuf + 0,  ih.t_us);
+                put_be64(w->jbuf + 8,  ih.fb_ts);
+                put_be32(w->jbuf + 16, ih.eye);
+                put_be32(w->jbuf + 20, ih.w);
+                put_be32(w->jbuf + 24, ih.h);
+                put_be32(w->jbuf + 28, STEREO_FMT_JPEG);
+                (void)send_record("FRAM", w->jbuf, STEREO_FRAM_HEAD + (uint32_t)jpg_len);
+                continue;
+            }
+        }
+
+        put_be64(w->work_buf + 0,  ih.t_us);
+        put_be64(w->work_buf + 8,  ih.fb_ts);
+        put_be32(w->work_buf + 16, ih.eye);
+        put_be32(w->work_buf + 20, ih.w);
+        put_be32(w->work_buf + 24, ih.h);
+        put_be32(w->work_buf + 28, ih.fmt);
+        (void)send_record("FRAM", w->work_buf, STEREO_FRAM_HEAD + ih.data_len);
+    }
+    return NULL;
+}
+
+/* Thread 2: accept frames from hook.c over Unix socket and dispatch to L/R encoder workers */
 static void *ipc_thread(void *arg) {
     int srv = *(int *)arg;
-    uint8_t *buf = (uint8_t *)malloc(STEREO_FRAM_HEAD + STEREO_MAX_FRAME_BYTES);
-    uint8_t *jbuf = (uint8_t *)malloc(STEREO_FRAM_HEAD + STEREO_MAX_FRAME_BYTES);
-    if (!buf) {
-        free(jbuf);
-        return NULL;
-    }
+    const size_t cap = STEREO_FRAM_HEAD + STEREO_MAX_FRAME_BYTES;
+    uint8_t *recv_buf = (uint8_t *)malloc(cap);
+    if (!recv_buf) return NULL;
 
-    nv12_jpeg_enc_t jenc;
-    nv12_jpeg_init(&jenc, 80);
+    enc_worker_t workers[2];
+    memset(workers, 0, sizeof workers);
+    int started[2] = { 0, 0 };
+    for (int i = 0; i < 2; i++) {
+        pthread_mutex_init(&workers[i].mu, NULL);
+        pthread_cond_init(&workers[i].cv, NULL);
+        workers[i].in_buf   = (uint8_t *)malloc(cap);
+        workers[i].work_buf = (uint8_t *)malloc(cap);
+        workers[i].jbuf     = (uint8_t *)malloc(cap);
+        nv12_jpeg_init(&workers[i].jenc, 80);
+        if (workers[i].in_buf && workers[i].work_buf) {
+            if (pthread_create(&workers[i].th, NULL, enc_worker_thread, &workers[i]) == 0) {
+                started[i] = 1;
+            }
+        }
+    }
 
     while (!g_stop) {
         int c = accept(srv, NULL, NULL);
@@ -188,38 +259,47 @@ static void *ipc_thread(void *arg) {
             stereo_ipc_hdr_t ih;
             if (recv_all(c, &ih, sizeof ih) < 0) break;
             if (ih.data_len > STEREO_MAX_FRAME_BYTES) break;
-            if (recv_all(c, buf + STEREO_FRAM_HEAD, ih.data_len) < 0) break;
+            if (recv_all(c, recv_buf + STEREO_FRAM_HEAD, ih.data_len) < 0) break;
 
-            if (jbuf && __atomic_load_n(&g_use_jpeg, __ATOMIC_ACQUIRE) &&
-                ih.fmt == STEREO_FMT_NV12 &&
-                ih.data_len == ih.w * ih.h * 3u / 2u) {
-                size_t jpg_len = nv12_encode_jpeg(
-                    &jenc, buf + STEREO_FRAM_HEAD, ih.w, ih.h,
-                    jbuf + STEREO_FRAM_HEAD, STEREO_MAX_FRAME_BYTES);
-                if (jpg_len > 0 && jpg_len <= STEREO_MAX_FRAME_BYTES) {
-                    put_be64(jbuf + 0,  ih.t_us);
-                    put_be64(jbuf + 8,  ih.fb_ts);
-                    put_be32(jbuf + 16, ih.eye);
-                    put_be32(jbuf + 20, ih.w);
-                    put_be32(jbuf + 24, ih.h);
-                    put_be32(jbuf + 28, STEREO_FMT_JPEG);
-                    (void)send_record("FRAM", jbuf, STEREO_FRAM_HEAD + (uint32_t)jpg_len);
-                    continue;
-                }
+            uint32_t idx = ih.eye & 1u;
+            if (started[idx]) {
+                enc_worker_t *w = &workers[idx];
+                pthread_mutex_lock(&w->mu);
+                uint8_t *tmp = w->in_buf;
+                w->in_buf = recv_buf;
+                recv_buf = tmp;
+                w->ih = ih;
+                w->has_job = 1;
+                pthread_cond_signal(&w->cv);
+                pthread_mutex_unlock(&w->mu);
+            } else {
+                put_be64(recv_buf + 0,  ih.t_us);
+                put_be64(recv_buf + 8,  ih.fb_ts);
+                put_be32(recv_buf + 16, ih.eye);
+                put_be32(recv_buf + 20, ih.w);
+                put_be32(recv_buf + 24, ih.h);
+                put_be32(recv_buf + 28, ih.fmt);
+                (void)send_record("FRAM", recv_buf, STEREO_FRAM_HEAD + ih.data_len);
             }
-
-            put_be64(buf + 0,  ih.t_us);
-            put_be64(buf + 8,  ih.fb_ts);
-            put_be32(buf + 16, ih.eye);
-            put_be32(buf + 20, ih.w);
-            put_be32(buf + 24, ih.h);
-            put_be32(buf + 28, ih.fmt);
-            (void)send_record("FRAM", buf, STEREO_FRAM_HEAD + ih.data_len);
         }
         close(c);
     }
-    free(jbuf);
-    free(buf);
+
+    for (int i = 0; i < 2; i++) {
+        if (started[i]) {
+            pthread_mutex_lock(&workers[i].mu);
+            workers[i].stop = 1;
+            pthread_cond_signal(&workers[i].cv);
+            pthread_mutex_unlock(&workers[i].mu);
+            pthread_join(workers[i].th, NULL);
+        }
+        free(workers[i].in_buf);
+        free(workers[i].work_buf);
+        free(workers[i].jbuf);
+        pthread_cond_destroy(&workers[i].cv);
+        pthread_mutex_destroy(&workers[i].mu);
+    }
+    free(recv_buf);
     return NULL;
 }
 

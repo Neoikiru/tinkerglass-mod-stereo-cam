@@ -80,7 +80,7 @@ static struct {
     uint64_t next_us;
 } g_planes[N_PLANES];
 
-#define Q_CAP 4
+#define Q_CAP 8
 typedef struct {
     stereo_ipc_hdr_t ih;
     uint8_t *data;
@@ -436,10 +436,16 @@ static void *tx_thread(void *arg) {
 static void enqueue_frame(const stereo_ipc_hdr_t *ih, uint8_t *data) {
     pthread_mutex_lock(&g_q_mu);
     if (g_q_count == Q_CAP) {
-        /* Drop oldest so DisplaySink never stalls if PC/USB is slower */
-        free(g_q[g_q_head].data);
-        g_q_head = (g_q_head + 1) % Q_CAP;
-        g_q_count--;
+        /* Drop oldest pair (if oldest two share fb_ts within 5 ms) to preserve L+R sync */
+        uint64_t t0 = g_q[g_q_head].ih.fb_ts;
+        uint64_t t1 = g_q[(g_q_head + 1) % Q_CAP].ih.fb_ts;
+        uint64_t dt = (t0 > t1) ? (t0 - t1) : (t1 - t0);
+        int drop = (g_q_count >= 2 && dt <= 5000ULL) ? 2 : 1;
+        for (int i = 0; i < drop; i++) {
+            free(g_q[g_q_head].data);
+            g_q_head = (g_q_head + 1) % Q_CAP;
+            g_q_count--;
+        }
     }
     int tail = (g_q_head + g_q_count) % Q_CAP;
     g_q[tail].ih = *ih;

@@ -2,9 +2,10 @@
  * nv12_jpeg.h — Self-contained, zero-dependency, ABI-safe NV12 -> Baseline
  * YUV 4:2:0 JPEG encoder (ITU-T T.81 / JFIF) for stereo_cam.
  *
- * Encodes directly from NV12 (Y + interleaved CbCr) in 16x16 MCUs using
- * the AAN fast 8x8 DCT and Annex K quantization/Huffman tables, with zero
- * heap allocations, zero external library calls, and strict bounds checking.
+ * Uses pure integer fixed-point AAN 8x8 DCT (Q12) with AArch64 NEON 4-lane
+ * vectorization, fixed-point reciprocal quantization (zero division/float in
+ * the inner loop), and fast flat-block early-out (near-zero cost on black
+ * letterbox/pillarbox regions).
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
@@ -15,6 +16,13 @@
 #include <stdint.h>
 #include <string.h>
 
+#if defined(__ARM_NEON) && defined(__aarch64__)
+#include <arm_neon.h>
+#define NV12_JPEG_USE_NEON 1
+#else
+#define NV12_JPEG_USE_NEON 0
+#endif
+
 typedef struct {
     uint16_t code;
     uint8_t  len;
@@ -23,8 +31,10 @@ typedef struct {
 typedef struct {
     uint8_t  q_y_zz[64];     /* Quantization table for Y in zigzag order */
     uint8_t  q_c_zz[64];     /* Quantization table for Cb/Cr in zigzag order */
-    float    fdtbl_y[64];    /* Pre-scaled 1/(8*aasf[r]*aasf[c]*q) in natural order */
-    float    fdtbl_c[64];
+    uint8_t  q_y_dc;         /* Natural-order DC quantizer for Y */
+    uint8_t  q_c_dc;         /* Natural-order DC quantizer for Cb/Cr */
+    int32_t  idtbl_y[64];    /* Q20 reciprocal quantizers in natural order */
+    int32_t  idtbl_c[64];
     nv12_huff_entry_t dc_y[12];
     nv12_huff_entry_t ac_y[256];
     nv12_huff_entry_t dc_c[12];
@@ -156,9 +166,9 @@ static inline void nv12_jpeg_build_huff(
 }
 
 static inline void nv12_jpeg_init(nv12_jpeg_enc_t *enc, int quality) {
-    static const float aasf[8] = {
-        1.0f, 1.387039845f, 1.306562965f, 1.175875602f,
-        1.0f, 0.785694958f, 0.541196100f, 0.275899379f
+    static const double aasf[8] = {
+        1.0, 1.3870398453221475, 1.3065629648763766, 1.1758756024193588,
+        1.0, 0.7856949583871022, 0.5411961001461970, 0.2758993792829431
     };
 
     if (quality < 1) quality = 1;
@@ -174,16 +184,20 @@ static inline void nv12_jpeg_init(nv12_jpeg_enc_t *enc, int quality) {
         qy_nat[i] = (uint8_t)vy;
         qc_nat[i] = (uint8_t)vc;
     }
+    enc->q_y_dc = qy_nat[0];
+    enc->q_c_dc = qc_nat[0];
+
     for (int i = 0; i < 64; i++) {
         enc->q_y_zz[i] = qy_nat[nv12_jpeg_zigzag[i]];
         enc->q_c_zz[i] = qc_nat[nv12_jpeg_zigzag[i]];
     }
+    /* Inputs to integer AAN DCT are pre-scaled by << 2 (factor 4), so total DCT scale is 32 * aasf[r] * aasf[c] */
     for (int r = 0; r < 8; r++) {
         for (int c = 0; c < 8; c++) {
             int i = r * 8 + c;
-            float denom = 8.0f * aasf[r] * aasf[c];
-            enc->fdtbl_y[i] = 1.0f / (denom * (float)qy_nat[i]);
-            enc->fdtbl_c[i] = 1.0f / (denom * (float)qc_nat[i]);
+            double denom = 32.0 * aasf[r] * aasf[c];
+            enc->idtbl_y[i] = (int32_t)((double)(1 << 20) / (denom * (double)qy_nat[i]) + 0.5);
+            enc->idtbl_c[i] = (int32_t)((double)(1 << 20) / (denom * (double)qc_nat[i]) + 0.5);
         }
     }
 
@@ -216,9 +230,7 @@ static inline void nv12_bw_bytes(nv12_jpeg_bw_t *bw, const uint8_t *src, size_t 
     }
 }
 
-static inline void nv12_bw_bits(nv12_jpeg_bw_t *bw, uint32_t bits, int nbits) {
-    bw->bitbuf = (bw->bitbuf << nbits) | (uint64_t)(bits & ((1u << nbits) - 1u));
-    bw->bitcnt += nbits;
+static inline void nv12_bw_drain(nv12_jpeg_bw_t *bw) {
     while (bw->bitcnt >= 8) {
         bw->bitcnt -= 8;
         uint8_t b = (uint8_t)(bw->bitbuf >> bw->bitcnt);
@@ -233,10 +245,21 @@ static inline void nv12_bw_bits(nv12_jpeg_bw_t *bw, uint32_t bits, int nbits) {
     }
 }
 
+static inline void nv12_bw_bits(nv12_jpeg_bw_t *bw, uint32_t bits, int nbits) {
+    bw->bitbuf = (bw->bitbuf << nbits) | (uint64_t)(bits & ((1u << nbits) - 1u));
+    bw->bitcnt += nbits;
+    if (bw->bitcnt >= 32) {
+        nv12_bw_drain(bw);
+    }
+}
+
 static inline void nv12_bw_flush(nv12_jpeg_bw_t *bw) {
+    nv12_bw_drain(bw);
     if (bw->bitcnt > 0) {
         int pad = 8 - bw->bitcnt;
-        nv12_bw_bits(bw, (1u << pad) - 1u, pad);
+        bw->bitbuf = (bw->bitbuf << pad) | (uint64_t)((1u << pad) - 1u);
+        bw->bitcnt = 8;
+        nv12_bw_drain(bw);
     }
 }
 
@@ -246,29 +269,135 @@ static inline int nv12_jpeg_nbits(int v) {
     return 32 - __builtin_clz(u);
 }
 
-static inline void nv12_jpeg_dct_quant_encode(
+/* Emit a flat 8x8 block (all pixels == val): DC only + EOB, zero DCT! */
+static inline void nv12_jpeg_encode_flat(
     nv12_jpeg_bw_t *bw,
-    float data[64],
-    const float fdtbl[64],
+    uint8_t val,
+    uint8_t q_dc,
     const nv12_huff_entry_t *dc_tbl,
     const nv12_huff_entry_t *ac_tbl,
     int *prev_dc)
 {
-    /* Pass 1: AAN 1D DCT on rows */
-    for (int r = 0; r < 64; r += 8) {
-        float *p = data + r;
-        float t0 = p[0] + p[7], t7 = p[0] - p[7];
-        float t1 = p[1] + p[6], t6 = p[1] - p[6];
-        float t2 = p[2] + p[5], t5 = p[2] - p[5];
-        float t3 = p[3] + p[4], t4 = p[3] - p[4];
+    int dc = ((int)val - 128) * 8;
+    int qdc = (dc >= 0) ? ((dc + ((int)q_dc >> 1)) / (int)q_dc)
+                        : -((-dc + ((int)q_dc >> 1)) / (int)q_dc);
+    if (qdc > 1023) qdc = 1023;
+    else if (qdc < -1023) qdc = -1023;
 
-        float t10 = t0 + t3, t13 = t0 - t3;
-        float t11 = t1 + t2, t12 = t1 - t2;
+    int diff = qdc - *prev_dc;
+    *prev_dc = qdc;
+    if (diff == 0) {
+        nv12_bw_bits(bw, dc_tbl[0].code, dc_tbl[0].len);
+    } else {
+        int cat = nv12_jpeg_nbits(diff);
+        if (cat > 11) cat = 11;
+        uint32_t amp = (uint32_t)(diff < 0 ? diff - 1 : diff) & ((1u << cat) - 1u);
+        nv12_bw_bits(bw, ((uint32_t)dc_tbl[cat].code << cat) | amp, dc_tbl[cat].len + cat);
+    }
+    nv12_bw_bits(bw, ac_tbl[0x00].code, ac_tbl[0x00].len); /* EOB */
+}
+
+#if NV12_JPEG_USE_NEON
+static inline void nv12_transpose4x4_s32(
+    int32x4_t *r0, int32x4_t *r1, int32x4_t *r2, int32x4_t *r3)
+{
+    int32x4_t t0 = vtrn1q_s32(*r0, *r1);
+    int32x4_t t1 = vtrn2q_s32(*r0, *r1);
+    int32x4_t t2 = vtrn1q_s32(*r2, *r3);
+    int32x4_t t3 = vtrn2q_s32(*r2, *r3);
+    *r0 = vreinterpretq_s32_s64(vtrn1q_s64(vreinterpretq_s64_s32(t0), vreinterpretq_s64_s32(t2)));
+    *r1 = vreinterpretq_s32_s64(vtrn1q_s64(vreinterpretq_s64_s32(t1), vreinterpretq_s64_s32(t3)));
+    *r2 = vreinterpretq_s32_s64(vtrn2q_s64(vreinterpretq_s64_s32(t0), vreinterpretq_s64_s32(t2)));
+    *r3 = vreinterpretq_s32_s64(vtrn2q_s64(vreinterpretq_s64_s32(t1), vreinterpretq_s64_s32(t3)));
+}
+
+static inline void nv12_transpose8x8_s32(int32x4_t lo[8], int32x4_t hi[8]) {
+    nv12_transpose4x4_s32(&lo[0], &lo[1], &lo[2], &lo[3]);
+    nv12_transpose4x4_s32(&hi[4], &hi[5], &hi[6], &hi[7]);
+    nv12_transpose4x4_s32(&hi[0], &hi[1], &hi[2], &hi[3]);
+    nv12_transpose4x4_s32(&lo[4], &lo[5], &lo[6], &lo[7]);
+    for (int i = 0; i < 4; i++) {
+        int32x4_t tmp = hi[i];
+        hi[i] = lo[i + 4];
+        lo[i + 4] = tmp;
+    }
+}
+
+static inline void nv12_dct_4cols_neon(int32x4_t p[8]) {
+    int32x4_t t0 = vaddq_s32(p[0], p[7]), t7 = vsubq_s32(p[0], p[7]);
+    int32x4_t t1 = vaddq_s32(p[1], p[6]), t6 = vsubq_s32(p[1], p[6]);
+    int32x4_t t2 = vaddq_s32(p[2], p[5]), t5 = vsubq_s32(p[2], p[5]);
+    int32x4_t t3 = vaddq_s32(p[3], p[4]), t4 = vsubq_s32(p[3], p[4]);
+
+    int32x4_t t10 = vaddq_s32(t0, t3), t13 = vsubq_s32(t0, t3);
+    int32x4_t t11 = vaddq_s32(t1, t2), t12 = vsubq_s32(t1, t2);
+
+    p[0] = vaddq_s32(t10, t11);
+    p[4] = vsubq_s32(t10, t11);
+
+    int32x4_t z1 = vrshrq_n_s32(vmulq_n_s32(vaddq_s32(t12, t13), 2896), 12);
+    p[2] = vaddq_s32(t13, z1);
+    p[6] = vsubq_s32(t13, z1);
+
+    t10 = vaddq_s32(t4, t5);
+    t11 = vaddq_s32(t5, t6);
+    t12 = vaddq_s32(t6, t7);
+
+    int32x4_t z5 = vrshrq_n_s32(vmulq_n_s32(vsubq_s32(t10, t12), 1567), 12);
+    int32x4_t z2 = vaddq_s32(vrshrq_n_s32(vmulq_n_s32(t10, 2217), 12), z5);
+    int32x4_t z4 = vaddq_s32(vrshrq_n_s32(vmulq_n_s32(t12, 5352), 12), z5);
+    int32x4_t z3 = vrshrq_n_s32(vmulq_n_s32(t11, 2896), 12);
+
+    int32x4_t z11 = vaddq_s32(t7, z3);
+    int32x4_t z13 = vsubq_s32(t7, z3);
+
+    p[5] = vaddq_s32(z13, z2);
+    p[3] = vsubq_s32(z13, z2);
+    p[1] = vaddq_s32(z11, z4);
+    p[7] = vsubq_s32(z11, z4);
+}
+#endif
+
+static inline void nv12_jpeg_dct_quant_encode(
+    nv12_jpeg_bw_t *bw,
+    int32_t data[64],
+    const int32_t idtbl[64],
+    const nv12_huff_entry_t *dc_tbl,
+    const nv12_huff_entry_t *ac_tbl,
+    int *prev_dc)
+{
+#if NV12_JPEG_USE_NEON
+    int32x4_t lo[8], hi[8];
+    for (int r = 0; r < 8; r++) {
+        lo[r] = vld1q_s32(data + r * 8);
+        hi[r] = vld1q_s32(data + r * 8 + 4);
+    }
+    nv12_transpose8x8_s32(lo, hi);
+    nv12_dct_4cols_neon(lo);
+    nv12_dct_4cols_neon(hi);
+    nv12_transpose8x8_s32(lo, hi);
+    nv12_dct_4cols_neon(lo);
+    nv12_dct_4cols_neon(hi);
+    for (int r = 0; r < 8; r++) {
+        vst1q_s32(data + r * 8,     lo[r]);
+        vst1q_s32(data + r * 8 + 4, hi[r]);
+    }
+#else
+    /* Pass 1: Pure integer Q12 AAN 1D DCT on rows */
+    for (int r = 0; r < 64; r += 8) {
+        int32_t *p = data + r;
+        int32_t t0 = p[0] + p[7], t7 = p[0] - p[7];
+        int32_t t1 = p[1] + p[6], t6 = p[1] - p[6];
+        int32_t t2 = p[2] + p[5], t5 = p[2] - p[5];
+        int32_t t3 = p[3] + p[4], t4 = p[3] - p[4];
+
+        int32_t t10 = t0 + t3, t13 = t0 - t3;
+        int32_t t11 = t1 + t2, t12 = t1 - t2;
 
         p[0] = t10 + t11;
         p[4] = t10 - t11;
 
-        float z1 = (t12 + t13) * 0.707106781f;
+        int32_t z1 = ((t12 + t13) * 2896 + 2048) >> 12;
         p[2] = t13 + z1;
         p[6] = t13 - z1;
 
@@ -276,13 +405,13 @@ static inline void nv12_jpeg_dct_quant_encode(
         t11 = t5 + t6;
         t12 = t6 + t7;
 
-        float z5 = (t10 - t12) * 0.382683433f;
-        float z2 = 0.541196100f * t10 + z5;
-        float z4 = 1.306562965f * t12 + z5;
-        float z3 = t11 * 0.707106781f;
+        int32_t z5 = ((t10 - t12) * 1567 + 2048) >> 12;
+        int32_t z2 = ((t10 * 2217 + 2048) >> 12) + z5;
+        int32_t z4 = ((t12 * 5352 + 2048) >> 12) + z5;
+        int32_t z3 = (t11 * 2896 + 2048) >> 12;
 
-        float z11 = t7 + z3;
-        float z13 = t7 - z3;
+        int32_t z11 = t7 + z3;
+        int32_t z13 = t7 - z3;
 
         p[5] = z13 + z2;
         p[3] = z13 - z2;
@@ -290,21 +419,21 @@ static inline void nv12_jpeg_dct_quant_encode(
         p[7] = z11 - z4;
     }
 
-    /* Pass 2: AAN 1D DCT on columns */
+    /* Pass 2: Pure integer Q12 AAN 1D DCT on columns */
     for (int c = 0; c < 8; c++) {
-        float *p = data + c;
-        float t0 = p[0]  + p[56], t7 = p[0]  - p[56];
-        float t1 = p[8]  + p[48], t6 = p[8]  - p[48];
-        float t2 = p[16] + p[40], t5 = p[16] - p[40];
-        float t3 = p[24] + p[32], t4 = p[24] - p[32];
+        int32_t *p = data + c;
+        int32_t t0 = p[0]  + p[56], t7 = p[0]  - p[56];
+        int32_t t1 = p[8]  + p[48], t6 = p[8]  - p[48];
+        int32_t t2 = p[16] + p[40], t5 = p[16] - p[40];
+        int32_t t3 = p[24] + p[32], t4 = p[24] - p[32];
 
-        float t10 = t0 + t3, t13 = t0 - t3;
-        float t11 = t1 + t2, t12 = t1 - t2;
+        int32_t t10 = t0 + t3, t13 = t0 - t3;
+        int32_t t11 = t1 + t2, t12 = t1 - t2;
 
         p[0]  = t10 + t11;
         p[32] = t10 - t11;
 
-        float z1 = (t12 + t13) * 0.707106781f;
+        int32_t z1 = ((t12 + t13) * 2896 + 2048) >> 12;
         p[16] = t13 + z1;
         p[48] = t13 - z1;
 
@@ -312,71 +441,61 @@ static inline void nv12_jpeg_dct_quant_encode(
         t11 = t5 + t6;
         t12 = t6 + t7;
 
-        float z5 = (t10 - t12) * 0.382683433f;
-        float z2 = 0.541196100f * t10 + z5;
-        float z4 = 1.306562965f * t12 + z5;
-        float z3 = t11 * 0.707106781f;
+        int32_t z5 = ((t10 - t12) * 1567 + 2048) >> 12;
+        int32_t z2 = ((t10 * 2217 + 2048) >> 12) + z5;
+        int32_t z4 = ((t12 * 5352 + 2048) >> 12) + z5;
+        int32_t z3 = (t11 * 2896 + 2048) >> 12;
 
-        float z11 = t7 + z3;
-        float z13 = t7 - z3;
+        int32_t z11 = t7 + z3;
+        int32_t z13 = t7 - z3;
 
         p[40] = z13 + z2;
         p[24] = z13 - z2;
         p[8]  = z11 + z4;
         p[56] = z11 - z4;
     }
+#endif
 
-    /* Quantize into zigzag order */
-    int zz[64];
-    for (int i = 0; i < 64; i++) {
-        int idx = nv12_jpeg_zigzag[i];
-        float v = data[idx] * fdtbl[idx];
-        int q = (int)(v >= 0.0f ? (v + 0.5f) : (v - 0.5f));
-        if (q > 1023) q = 1023;
-        else if (q < -1023) q = -1023;
-        zz[i] = q;
-    }
+    /* Quantize & encode DC coefficient */
+    int32_t v0 = data[0];
+    int q0 = (int)(((int64_t)v0 * idtbl[0] + (1LL << 19)) >> 20);
+    if (q0 > 1023) q0 = 1023;
+    else if (q0 < -1023) q0 = -1023;
 
-    /* Encode DC coefficient */
-    int diff = zz[0] - *prev_dc;
-    *prev_dc = zz[0];
+    int diff = q0 - *prev_dc;
+    *prev_dc = q0;
     if (diff == 0) {
         nv12_bw_bits(bw, dc_tbl[0].code, dc_tbl[0].len);
     } else {
         int cat = nv12_jpeg_nbits(diff);
         if (cat > 11) cat = 11;
-        nv12_bw_bits(bw, dc_tbl[cat].code, dc_tbl[cat].len);
-        nv12_bw_bits(bw, (uint32_t)(diff < 0 ? diff - 1 : diff), cat);
+        uint32_t amp = (uint32_t)(diff < 0 ? diff - 1 : diff) & ((1u << cat) - 1u);
+        nv12_bw_bits(bw, ((uint32_t)dc_tbl[cat].code << cat) | amp, dc_tbl[cat].len + cat);
     }
 
-    /* Find last non-zero AC coefficient */
-    int last_nz = 63;
-    while (last_nz > 0 && zz[last_nz] == 0) last_nz--;
-    if (last_nz == 0) {
-        nv12_bw_bits(bw, ac_tbl[0x00].code, ac_tbl[0x00].len); /* EOB */
-        return;
-    }
-
-    /* Encode AC coefficients */
+    /* Single-pass zigzag quantization + AC Huffman encoding */
     int run = 0;
-    for (int i = 1; i <= last_nz; i++) {
-        int v = zz[i];
-        if (v == 0) {
+    for (int i = 1; i < 64; i++) {
+        int idx = nv12_jpeg_zigzag[i];
+        int32_t v = data[idx];
+        int q = (int)(((int64_t)v * idtbl[idx] + (1LL << 19)) >> 20);
+        if (q == 0) {
             run++;
         } else {
+            if (q > 1023) q = 1023;
+            else if (q < -1023) q = -1023;
             while (run >= 16) {
                 nv12_bw_bits(bw, ac_tbl[0xF0].code, ac_tbl[0xF0].len); /* ZRL */
                 run -= 16;
             }
-            int cat = nv12_jpeg_nbits(v);
-            if (cat > 10) cat = 10;
+            int cat = nv12_jpeg_nbits(q);
             uint8_t sym = (uint8_t)((run << 4) | cat);
-            nv12_bw_bits(bw, ac_tbl[sym].code, ac_tbl[sym].len);
-            nv12_bw_bits(bw, (uint32_t)(v < 0 ? v - 1 : v), cat);
+            uint32_t amp = (uint32_t)(q < 0 ? q - 1 : q) & ((1u << cat) - 1u);
+            nv12_bw_bits(bw, ((uint32_t)ac_tbl[sym].code << cat) | amp, ac_tbl[sym].len + cat);
             run = 0;
         }
     }
-    if (last_nz < 63) {
+    if (run > 0) {
         nv12_bw_bits(bw, ac_tbl[0x00].code, ac_tbl[0x00].len); /* EOB */
     }
 }
@@ -466,44 +585,75 @@ static inline size_t nv12_encode_jpeg(
     const uint32_t uv_h = h >> 1;
 
     int prev_y = 0, prev_cb = 0, prev_cr = 0;
-    float blk[64], blk_cr[64];
+    int32_t blk[64], blk_cr[64];
 
     for (uint32_t my = 0; my < h; my += 16) {
         for (uint32_t mx = 0; mx < w; mx += 16) {
-            /* Fast interior MCU path (no per-pixel bounds clamping) */
+            /* Fast interior MCU path (no per-pixel bounds clamping + flat-block early-out) */
             if (mx + 16 <= w && my + 16 <= h) {
-                /* 4 Y blocks: (0,0), (8,0), (0,8), (8,8) */
                 static const uint32_t ox[4] = { 0, 8, 0, 8 };
                 static const uint32_t oy[4] = { 0, 0, 8, 8 };
                 for (int b = 0; b < 4; b++) {
-                    const uint8_t *row = y_plane + (size_t)(my + oy[b]) * w + (mx + ox[b]);
+                    const uint8_t *base = y_plane + (size_t)(my + oy[b]) * w + (mx + ox[b]);
+                    uint8_t first = base[0];
+                    uint64_t pat = (uint64_t)first * 0x0101010101010101ULL;
+                    uint64_t diff_acc = 0;
+                    const uint8_t *row = base;
                     for (int r = 0; r < 8; r++) {
-                        float *dst = blk + r * 8;
-                        dst[0] = (float)row[0] - 128.0f;
-                        dst[1] = (float)row[1] - 128.0f;
-                        dst[2] = (float)row[2] - 128.0f;
-                        dst[3] = (float)row[3] - 128.0f;
-                        dst[4] = (float)row[4] - 128.0f;
-                        dst[5] = (float)row[5] - 128.0f;
-                        dst[6] = (float)row[6] - 128.0f;
-                        dst[7] = (float)row[7] - 128.0f;
+                        uint64_t w64;
+                        memcpy(&w64, row, 8);
+                        diff_acc |= (w64 ^ pat);
                         row += w;
                     }
-                    nv12_jpeg_dct_quant_encode(&bw, blk, enc->fdtbl_y, enc->dc_y, enc->ac_y, &prev_y);
+                    if (diff_acc == 0) {
+                        nv12_jpeg_encode_flat(&bw, first, enc->q_y_dc, enc->dc_y, enc->ac_y, &prev_y);
+                    } else {
+                        row = base;
+                        for (int r = 0; r < 8; r++) {
+                            int32_t *dst = blk + r * 8;
+                            dst[0] = ((int32_t)row[0] - 128) << 2;
+                            dst[1] = ((int32_t)row[1] - 128) << 2;
+                            dst[2] = ((int32_t)row[2] - 128) << 2;
+                            dst[3] = ((int32_t)row[3] - 128) << 2;
+                            dst[4] = ((int32_t)row[4] - 128) << 2;
+                            dst[5] = ((int32_t)row[5] - 128) << 2;
+                            dst[6] = ((int32_t)row[6] - 128) << 2;
+                            dst[7] = ((int32_t)row[7] - 128) << 2;
+                            row += w;
+                        }
+                        nv12_jpeg_dct_quant_encode(&bw, blk, enc->idtbl_y, enc->dc_y, enc->ac_y, &prev_y);
+                    }
                 }
                 /* 1 Cb + 1 Cr block directly from interleaved NV12 UV plane */
-                const uint8_t *uvrow = uv_plane + (size_t)(my >> 1) * w + mx;
+                const uint8_t *uvbase = uv_plane + (size_t)(my >> 1) * w + mx;
+                uint8_t u0 = uvbase[0], v0 = uvbase[1];
+                uint64_t uv_pat = (uint64_t)((uint16_t)u0 | ((uint16_t)v0 << 8)) * 0x0001000100010001ULL;
+                uint64_t uv_diff = 0;
+                const uint8_t *uvrow = uvbase;
                 for (int r = 0; r < 8; r++) {
-                    float *dcb = blk + r * 8;
-                    float *dcr = blk_cr + r * 8;
-                    for (int c = 0; c < 8; c++) {
-                        dcb[c] = (float)uvrow[c * 2]     - 128.0f;
-                        dcr[c] = (float)uvrow[c * 2 + 1] - 128.0f;
-                    }
+                    uint64_t a, b64;
+                    memcpy(&a, uvrow, 8);
+                    memcpy(&b64, uvrow + 8, 8);
+                    uv_diff |= (a ^ uv_pat) | (b64 ^ uv_pat);
                     uvrow += w;
                 }
-                nv12_jpeg_dct_quant_encode(&bw, blk,    enc->fdtbl_c, enc->dc_c, enc->ac_c, &prev_cb);
-                nv12_jpeg_dct_quant_encode(&bw, blk_cr, enc->fdtbl_c, enc->dc_c, enc->ac_c, &prev_cr);
+                if (uv_diff == 0) {
+                    nv12_jpeg_encode_flat(&bw, u0, enc->q_c_dc, enc->dc_c, enc->ac_c, &prev_cb);
+                    nv12_jpeg_encode_flat(&bw, v0, enc->q_c_dc, enc->dc_c, enc->ac_c, &prev_cr);
+                } else {
+                    uvrow = uvbase;
+                    for (int r = 0; r < 8; r++) {
+                        int32_t *dcb = blk + r * 8;
+                        int32_t *dcr = blk_cr + r * 8;
+                        for (int c = 0; c < 8; c++) {
+                            dcb[c] = ((int32_t)uvrow[c * 2]     - 128) << 2;
+                            dcr[c] = ((int32_t)uvrow[c * 2 + 1] - 128) << 2;
+                        }
+                        uvrow += w;
+                    }
+                    nv12_jpeg_dct_quant_encode(&bw, blk,    enc->idtbl_c, enc->dc_c, enc->ac_c, &prev_cb);
+                    nv12_jpeg_dct_quant_encode(&bw, blk_cr, enc->idtbl_c, enc->dc_c, enc->ac_c, &prev_cr);
+                }
             } else {
                 /* Edge MCU path (e.g. 640x360 where 360 % 16 == 8): clamp coordinates */
                 static const uint32_t ox[4] = { 0, 8, 0, 8 };
@@ -513,14 +663,14 @@ static inline size_t nv12_encode_jpeg(
                         uint32_t yy = my + oy[b] + (uint32_t)r;
                         if (yy >= h) yy = h - 1;
                         const uint8_t *row = y_plane + (size_t)yy * w;
-                        float *dst = blk + r * 8;
+                        int32_t *dst = blk + r * 8;
                         for (int c = 0; c < 8; c++) {
                             uint32_t xx = mx + ox[b] + (uint32_t)c;
                             if (xx >= w) xx = w - 1;
-                            dst[c] = (float)row[xx] - 128.0f;
+                            dst[c] = ((int32_t)row[xx] - 128) << 2;
                         }
                     }
-                    nv12_jpeg_dct_quant_encode(&bw, blk, enc->fdtbl_y, enc->dc_y, enc->ac_y, &prev_y);
+                    nv12_jpeg_dct_quant_encode(&bw, blk, enc->idtbl_y, enc->dc_y, enc->ac_y, &prev_y);
                 }
                 uint32_t umy = my >> 1;
                 uint32_t umx = mx >> 1;
@@ -528,17 +678,17 @@ static inline size_t nv12_encode_jpeg(
                     uint32_t yy = umy + (uint32_t)r;
                     if (yy >= uv_h) yy = uv_h - 1;
                     const uint8_t *uvrow = uv_plane + (size_t)yy * w;
-                    float *dcb = blk + r * 8;
-                    float *dcr = blk_cr + r * 8;
+                    int32_t *dcb = blk + r * 8;
+                    int32_t *dcr = blk_cr + r * 8;
                     for (int c = 0; c < 8; c++) {
                         uint32_t xx = umx + (uint32_t)c;
                         if (xx >= uv_w) xx = uv_w - 1;
-                        dcb[c] = (float)uvrow[xx * 2]     - 128.0f;
-                        dcr[c] = (float)uvrow[xx * 2 + 1] - 128.0f;
+                        dcb[c] = ((int32_t)uvrow[xx * 2]     - 128) << 2;
+                        dcr[c] = ((int32_t)uvrow[xx * 2 + 1] - 128) << 2;
                     }
                 }
-                nv12_jpeg_dct_quant_encode(&bw, blk,    enc->fdtbl_c, enc->dc_c, enc->ac_c, &prev_cb);
-                nv12_jpeg_dct_quant_encode(&bw, blk_cr, enc->fdtbl_c, enc->dc_c, enc->ac_c, &prev_cr);
+                nv12_jpeg_dct_quant_encode(&bw, blk,    enc->idtbl_c, enc->dc_c, enc->ac_c, &prev_cb);
+                nv12_jpeg_dct_quant_encode(&bw, blk_cr, enc->idtbl_c, enc->dc_c, enc->ac_c, &prev_cr);
             }
             if (bw.overflow) return 0;
         }
