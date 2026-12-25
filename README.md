@@ -1,6 +1,6 @@
 # stereo_cam — Stereo 3D Scanner, 100 Hz IMU & 60 Hz Binocular AR HUD for DJI Goggles 3
 
-[![Platform](https://img.shields.io/badge/Platform-DJI%20Goggles%203%20(zv902)-1f6feb?style=flat-square)](https://github.com/tinkerglass)
+[![Platform](https://img.shields.io/badge/Platform-DJI%20Goggles%203%20(zv902)-1f6feb?style=flat-square)](https://github.com/tinkerglass-org/tinkerglass)
 [![Firmware](https://img.shields.io/badge/Firmware-01.00.1600-blue?style=flat-square)](#)
 [![Tinkerglass SDK](https://img.shields.io/badge/Tinkerglass%20SDK-%5E1.1.0-6f42c1?style=flat-square)](#)
 [![License](https://img.shields.io/badge/License-AGPL--3.0-green?style=flat-square)](LICENSE)
@@ -8,7 +8,7 @@
 
 > [!WARNING]
 > **Unofficial Community Mod — Use at Your Own Risk.**
-> This is an independent community [Tinkerglass](https://github.com/tinkerglass) mod targeting **DJI Goggles 3 (`zv902`) on firmware `01.00.1600` only**. It has been developed and tested **RAM-only** via `tg dev push` (zero persistent flash writes). No DJI proprietary code, libraries, or firmware binaries are included or redistributed. Modifying your headset is solely your responsibility.
+> This is an independent community [Tinkerglass](https://github.com/tinkerglass-org/tinkerglass) mod targeting **DJI Goggles 3 (`zv902`) on firmware `01.00.1600` only**. It has been developed and tested **RAM-only** via `tg dev push` (zero persistent flash writes). No DJI proprietary code, libraries, or firmware binaries are included or redistributed. Modifying your headset is solely your responsibility.
 
 `stereo_cam` turns DJI Goggles 3's dual front Real View cameras and onboard IMU into a hardware-shutter-synced stereo-inertial sensor and a `<5 ms` 60 Hz binocular 3D AR headset—streaming synchronized L+R frames (`1280×720` or `640×360`, 2-core ARM NEON JPEG / NV12 / Y8) + 100 Hz `core.hub` IMU over TCP `:47900`, and rendering a calibrated stereoscopic 3D wireframe HUD and rotating room minimap directly onto both eyes' display buffers.
 
