@@ -39,52 +39,6 @@ static char g_ctrl_path[256];
 static char g_hook_so[256];
 static stereo_ctrl_t *g_ctrl;
 static pid_t g_armed_pid;
-static int g_hide_fd = -1;
-
-static void get_run_root(char *out, size_t n) {
-    const char *root = getenv("TG_RUN_ROOT");
-    if (root && *root) { snprintf(out, n, "%s", root); return; }
-    snprintf(out, n, "%s", g_run_dir);
-    char *sl = strrchr(out, '/');
-    if (sl && sl != out) *sl = '\0';
-}
-
-/* Acquire core.display gui_hide lease (hides DJI "cannot connect to air unit" popup) */
-static void gui_hide_begin(void) {
-    if (g_hide_fd >= 0) return;
-    char root[256], p_hide[300], p_ack[300];
-    get_run_root(root, sizeof root);
-    snprintf(p_hide, sizeof p_hide, "%s/%s", root, TG_FILE_GUI_HIDE);
-    snprintf(p_ack,  sizeof p_ack,  "%s/%s", root, TG_FILE_GUI_HIDDEN);
-
-    int fd = -1;
-    for (int tries = 0; tries < 5; tries++) {
-        fd = open(p_hide, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
-        if (fd < 0) return;
-        if (flock(fd, LOCK_EX | LOCK_NB) < 0) { close(fd); fd = -1; usleep(20000); continue; }
-        struct stat st1, st2;
-        if (fstat(fd, &st1) == 0 && stat(p_hide, &st2) == 0 && st1.st_ino == st2.st_ino) break;
-        close(fd); fd = -1;
-    }
-    if (fd < 0) return;
-    char b[64];
-    int n = snprintf(b, sizeof b, "%d alpha=0 keys=", (int)getpid());
-    memset(b + n, ' ', sizeof b - 1 - (size_t)n);
-    b[sizeof b - 1] = '\n';
-    if (ftruncate(fd, 0) == 0) (void)!pwrite(fd, b, sizeof b, 0);
-    g_hide_fd = fd;
-    for (int i = 0; i < 20 && access(p_ack, F_OK) != 0; i++) usleep(20000);
-}
-
-static void gui_hide_end(void) {
-    if (g_hide_fd < 0) return;
-    char root[256], p_hide[300];
-    get_run_root(root, sizeof root);
-    snprintf(p_hide, sizeof p_hide, "%s/%s", root, TG_FILE_GUI_HIDE);
-    unlink(p_hide);
-    close(g_hide_fd);
-    g_hide_fd = -1;
-}
 
 static void on_sig(int sig) { (void)sig; g_stop = 1; }
 
@@ -386,7 +340,6 @@ int main(void) {
                         uint8_t pct = msh_buf[2];
                         uint32_t expect = STEREO_MSH3_HEAD + (uint32_t)ne * (uint32_t)sizeof(stereo_edge3d_t);
                         if (ne <= STEREO_MAX_EDGES && blen == expect && g_ctrl) {
-                            gui_hide_begin();
                             uint32_t back = 1u - (__atomic_load_n(&g_ctrl->hud_front, __ATOMIC_RELAXED) & 1u);
                             g_ctrl->hud_slot[back].n_edges = ne;
                             g_ctrl->hud_slot[back].hud_pct = pct;
@@ -422,7 +375,6 @@ int main(void) {
                     __atomic_store_n(&g_ctrl->hud_active, 0u, __ATOMIC_RELEASE);
                     __atomic_store_n(&g_ctrl->cam2_valid, 0u, __ATOMIC_RELEASE);
                 }
-                gui_hide_end();
                 set_capture(0, scale, fps, 0);
                 pthread_mutex_lock(&g_tx_mu);
                 g_client_fd = -1;
@@ -434,7 +386,6 @@ int main(void) {
     }
 
     if (g_ctrl) __atomic_store_n(&g_ctrl->hud_active, 0u, __ATOMIC_RELEASE);
-    gui_hide_end();
     set_capture(0, 2, 10, 0);
     shutdown(tcp_srv, SHUT_RDWR);
     shutdown(ipc_srv, SHUT_RDWR);
