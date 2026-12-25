@@ -133,6 +133,20 @@ static void nv12_rect(uint8_t *va, uint32_t st, uint32_t uvs, uint32_t uvo,
     }
 }
 
+static void nv12_darken_rect(uint8_t *va, uint32_t st,
+                             int max_w, int max_h, int x0, int y0, int x1, int y1) {
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > max_w) x1 = max_w;
+    if (y1 > max_h) y1 = max_h;
+    if (x0 >= x1 || y0 >= y1) return;
+    for (int y = y0; y < y1; y++) {
+        uint8_t *row = va + (size_t)y * st;
+        for (int x = x0; x < x1; x++)
+            row[x] = (uint8_t)((row[x] * 5u) >> 4);
+    }
+}
+
 static void nv12_box(uint8_t *va, uint32_t st, uint32_t uvs, uint32_t uvo,
                      int mw, int mh, int x0, int y0, int x1, int y1, int th,
                      uint8_t Y, uint8_t U, uint8_t V) {
@@ -252,6 +266,7 @@ static void draw_stereo_hud_nv12(uint8_t *va, uint32_t w, uint32_t h,
     float R_ref[9];
     memcpy(R_ref, g_ctrl->hud_slot[front].R_imu_ref, sizeof R_ref);
     uint8_t pct = g_ctrl->hud_slot[front].hud_pct;
+    uint8_t mm  = g_ctrl->hud_slot[front].minimap_corner;
     char txt[60];
     memcpy(txt, g_ctrl->hud_slot[front].hud_text, sizeof txt);
     txt[59] = '\0';
@@ -287,7 +302,28 @@ static void draw_stereo_hud_nv12(uint8_t *va, uint32_t w, uint32_t h,
         memcpy(ct, g_ctrl->cam2[eye].t, sizeof ct);
     }
 
+    /* Translucent dark shaded backdrop behind the active minimap corner (before edges) */
+    if (mm >= 1u && mm <= 4u) {
+        int mx0 = 0, my0 = 0, mx1 = 0, my1 = 0;
+        switch (mm) {
+        case 1u: mx0 = 20;       my0 = 70;       mx1 = 240;     my1 = 260;     break; /* tl */
+        case 2u: mx0 = aw - 240; my0 = 70;       mx1 = aw - 20; my1 = 260;     break; /* tr */
+        case 3u: mx0 = 20;       my0 = ah - 210; mx1 = 240;     my1 = ah - 20; break; /* bl */
+        case 4u: mx0 = aw - 240; my0 = ah - 210; mx1 = aw - 20; my1 = ah - 20; break; /* br */
+        default: break;
+        }
+        nv12_darken_rect(va, st, aw, ah, mx0, my0, mx1, my1);
+        nv12_box(va, st, uvs, uvo, aw, ah, mx0, my0, mx1, my1, 1, 128, 128, 128);
+    }
+
     /* On-device 60 Hz 3D->2D projection of all smooth world-locked mesh edges! */
+    static const uint8_t PAL[5][3] = {
+        { 215, 220,  40 }, /* 0: Quest Cyan */
+        { 195,  45, 195 }, /* 1: Warm Amber */
+        { 165, 210, 225 }, /* 2: Bright Magenta */
+        { 210,  50,  55 }, /* 3: Bright Lime Green */
+        { 240, 128, 128 }, /* 4: Crisp White */
+    };
     for (uint16_t i = 0; i < ne; i++) {
         const stereo_edge3d_t e = g_ctrl->hud_slot[front].edges[i];
         float ax = e.ax_mm * 0.001f - tw[0], ay = e.ay_mm * 0.001f - tw[1], az = e.az_mm * 0.001f - tw[2];
@@ -327,10 +363,8 @@ static void draw_stereo_hud_nv12(uint8_t *va, uint32_t w, uint32_t h,
             (y0 < -40 && y1 < -40) || (y0 > ah + 40 && y1 > ah + 40))
             continue;
 
-        if (e.col == 0)
-            nv12_line(va, st, uvs, uvo, aw, ah, x0, y0, x1, y1, 215, 220, 40);  /* Quest cyan */
-        else
-            nv12_line(va, st, uvs, uvo, aw, ah, x0, y0, x1, y1, 195, 45, 195);  /* Warm amber */
+        const uint8_t *col = PAL[e.col < 5u ? e.col : 1u];
+        nv12_line(va, st, uvs, uvo, aw, ah, x0, y0, x1, y1, col[0], col[1], col[2]);
     }
 
     /* Clean static top stats bar */

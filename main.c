@@ -42,6 +42,83 @@ static stereo_ctrl_t *g_ctrl;
 static pid_t g_armed_pid;
 static uint32_t g_use_jpeg;
 
+typedef struct {
+    uint16_t port;
+    uint32_t scale;     /* 1 = 1280x720, 2 = 640x360 */
+    uint32_t fps;       /* 1..30 */
+    uint32_t luma_only; /* 0 or 1 */
+    uint32_t jpeg;      /* 0 or 1 */
+    uint32_t minimap;   /* 0=off, 1=tl, 2=tr, 3=bl, 4=br */
+} stereo_cfg_t;
+
+static int cfg_value(const char *text, const char *key, char *out, size_t n) {
+    size_t kl = strlen(key);
+    for (const char *l = text; *l;) {
+        if (!strncmp(l, key, kl) && l[kl] == '=') {
+            size_t len = strcspn(l + kl + 1, "\r\n");
+            if (len >= n) len = n - 1;
+            memcpy(out, l + kl + 1, len);
+            out[len] = '\0';
+            return 1;
+        }
+        const char *nl = strchr(l, '\n');
+        if (!nl) break;
+        l = nl + 1;
+    }
+    return 0;
+}
+
+static uint32_t cfg_parse_bool(const char *s, uint32_t def) {
+    if (!strcmp(s, "1") || !strcmp(s, "true") || !strcmp(s, "yes") || !strcmp(s, "on")) return 1u;
+    if (!strcmp(s, "0") || !strcmp(s, "false") || !strcmp(s, "no") || !strcmp(s, "off")) return 0u;
+    return def;
+}
+
+static void load_config(stereo_cfg_t *c) {
+    c->port      = STEREO_DEFAULT_PORT;
+    c->scale     = 1u;  /* default: 1280x720 */
+    c->fps       = 15u; /* default: 15 fps */
+    c->luma_only = 0u;  /* default: false */
+    c->jpeg      = 1u;  /* default: true */
+    c->minimap   = 4u;  /* default: br */
+
+    char path[300], text[4096], v[64];
+    const char *env = getenv("TG_CONFIG_FILE");
+    snprintf(path, sizeof path, "%s", (env && *env) ? env : TG_PATH_CONFIG "/stereo_cam.conf");
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    ssize_t n = read(fd, text, sizeof text - 1);
+    close(fd);
+    if (n <= 0) return;
+    text[n] = '\0';
+
+    if (cfg_value(text, "port", v, sizeof v)) {
+        char *end = NULL;
+        long p = strtol(v, &end, 10);
+        if (v[0] && end && !*end && p >= 1 && p <= 65535) c->port = (uint16_t)p;
+    }
+    if (cfg_value(text, "scale", v, sizeof v)) {
+        if (!strcmp(v, "1280x720") || !strcmp(v, "1")) c->scale = 1u;
+        else if (!strcmp(v, "640x360") || !strcmp(v, "2")) c->scale = 2u;
+    }
+    if (cfg_value(text, "fps", v, sizeof v)) {
+        char *end = NULL;
+        long f = strtol(v, &end, 10);
+        if (v[0] && end && !*end && f >= 1 && f <= 30) c->fps = (uint32_t)f;
+    }
+    if (cfg_value(text, "luma_only", v, sizeof v))
+        c->luma_only = cfg_parse_bool(v, c->luma_only);
+    if (cfg_value(text, "jpeg", v, sizeof v))
+        c->jpeg = cfg_parse_bool(v, c->jpeg);
+    if (cfg_value(text, "minimap", v, sizeof v)) {
+        if (!strcmp(v, "off"))     c->minimap = 0u;
+        else if (!strcmp(v, "tl")) c->minimap = 1u;
+        else if (!strcmp(v, "tr")) c->minimap = 2u;
+        else if (!strcmp(v, "bl")) c->minimap = 3u;
+        else if (!strcmp(v, "br")) c->minimap = 4u;
+    }
+}
+
 static void on_sig(int sig) { (void)sig; g_stop = 1; }
 
 static int send_all(int fd, const void *buf, size_t n) {
@@ -349,7 +426,11 @@ int main(void) {
     }
     snprintf(g_hook_so, sizeof g_hook_so, "%s/stereo_cam.so", exe);
 
-    uint16_t port = STEREO_DEFAULT_PORT;
+    stereo_cfg_t boot_cfg;
+    load_config(&boot_cfg);
+    uint16_t port = boot_cfg.port;
+    char wait_detail[80];
+    snprintf(wait_detail, sizeof wait_detail, "TCP :%u — open 3D Real View (PiP off)", port);
 
     unlink(g_ipc_path);
     int ipc_srv = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -381,7 +462,7 @@ int main(void) {
 
     /* Arm dji_media_server ONCE at startup so captures never stall DisplaySink */
     (void)ensure_media_server_armed();
-    write_status("blue", "Waiting", "TCP :47900 — open 3D Real View (PiP off)");
+    write_status("blue", "Waiting", wait_detail);
 
     while (!g_stop) {
         int c = accept(tcp_srv, NULL, NULL);
@@ -401,12 +482,21 @@ int main(void) {
             uint32_t fps   = get_be32(body + 8);
             uint32_t flags = get_be32(body + 12);
             if (ver == STEREO_WIRE_VERSION) {
-                if (scale != 1 && scale != 2) scale = 2;
-                if (fps < 1 || fps > 30) fps = 10;
-                uint32_t luma_only = (flags & STEREO_FLAG_LUMA_ONLY) ? 1u : 0u;
-                uint32_t use_jpeg  = (!luma_only && (flags & STEREO_FLAG_JPEG)) ? 1u : 0u;
+                stereo_cfg_t cfg;
+                load_config(&cfg);
+                if (scale != 1u && scale != 2u) scale = cfg.scale;
+                if (fps < 1u || fps > 30u) fps = cfg.fps;
+                uint32_t luma_only, use_jpeg;
+                if (flags & STEREO_FLAG_CFG_MODE) {
+                    luma_only = cfg.luma_only;
+                    use_jpeg  = (!luma_only && cfg.jpeg) ? 1u : 0u;
+                } else {
+                    luma_only = (flags & STEREO_FLAG_LUMA_ONLY) ? 1u : 0u;
+                    use_jpeg  = (!luma_only && (flags & STEREO_FLAG_JPEG)) ? 1u : 0u;
+                }
                 uint32_t eff_flags = (luma_only ? STEREO_FLAG_LUMA_ONLY : 0u) |
-                                     (use_jpeg  ? STEREO_FLAG_JPEG      : 0u);
+                                     (use_jpeg  ? STEREO_FLAG_JPEG      : 0u) |
+                                     ((cfg.minimap & 7u) << 8);
                 __atomic_store_n(&g_use_jpeg, use_jpeg, __ATOMIC_RELEASE);
 
                 pthread_mutex_lock(&g_tx_mu);
@@ -452,11 +542,14 @@ int main(void) {
                         if (recv_all(c, msh_buf, blen) < 0) break;
                         uint16_t ne = (uint16_t)((msh_buf[0] << 8) | msh_buf[1]);
                         uint8_t pct = msh_buf[2];
+                        uint8_t mm  = msh_buf[3];
+                        if (mm > 4u) mm = 0u;
                         uint32_t expect = STEREO_MSH3_HEAD + (uint32_t)ne * (uint32_t)sizeof(stereo_edge3d_t);
                         if (ne <= STEREO_MAX_EDGES && blen == expect && g_ctrl) {
                             uint32_t back = 1u - (__atomic_load_n(&g_ctrl->hud_front, __ATOMIC_RELAXED) & 1u);
                             g_ctrl->hud_slot[back].n_edges = ne;
                             g_ctrl->hud_slot[back].hud_pct = pct;
+                            g_ctrl->hud_slot[back].minimap_corner = mm;
                             memcpy(g_ctrl->hud_slot[back].hud_text, msh_buf + 4, 60);
                             g_ctrl->hud_slot[back].hud_text[59] = '\0';
                             const uint8_t *fp = msh_buf + 64;
@@ -494,7 +587,7 @@ int main(void) {
                 pthread_mutex_lock(&g_tx_mu);
                 g_client_fd = -1;
                 pthread_mutex_unlock(&g_tx_mu);
-                write_status("blue", "Waiting", "TCP :47900 — open 3D Real View (PiP off)");
+                write_status("blue", "Waiting", wait_detail);
             }
         }
         close(c);

@@ -6,11 +6,12 @@
  *
  *   PC -> goggles:
  *     HELO  u32be version(1), u32be scale(0=cfg,1=1280x720,2=640x360),
- *           u32be fps(0=cfg,1..30), u32be flags(bit0=luma_only,bit1=jpeg)
+ *           u32be fps(0=cfg,1..30), u32be flags(bit0=luma_only,bit1=jpeg,bit2=cfg_mode)
  *     QUIT  (empty)
  *
  *   goggles -> PC:
- *     INFO  u32be version(1), u32be scale, u32be fps, u32be flags
+ *     INFO  u32be version(1), u32be scale, u32be fps,
+ *           u32be flags(bit0=luma_only,bit1=jpeg,bits8..10=minimap_corner)
  *     IMUS  u64be t_us, u32be mcu_t_us, u32be seq, f32be w, f32be x, f32be y, f32be z
  *     FRAM  u64be t_us, u64be fb_ts, u32be eye(0=L,1=R), u32be w, u32be h, u32be fmt(1=Y8,2=NV12,3=JPEG),
  *           raw pixels (w*h for Y8, w*h*3/2 for NV12, variable bytes for JPEG)
@@ -33,13 +34,15 @@
 
 #define STEREO_FLAG_LUMA_ONLY 1u
 #define STEREO_FLAG_JPEG      2u
+#define STEREO_FLAG_CFG_MODE  4u
 
 #define STEREO_HELO_BODY 16u
 #define STEREO_INFO_BODY 16u
 #define STEREO_IMUS_BODY 32u
 #define STEREO_FRAM_HEAD  32u
-#define STEREO_MAX_EDGES  1536u
-/* MSH3 body: n_edges(2) pct(1) pad(1) text(60) + fx,fy,cx,cy,baseline(20) + t_wc(12) + R_imu_ref(36) = 132 B + edges(n*14) */
+#define STEREO_MAX_EDGES  2560u
+/* MSH3 body: n_edges(2) pct(1) minimap_corner(1: 0=off,1=tl,2=tr,3=bl,4=br) text(60)
+ *            + fx,fy,cx,cy,baseline(20) + t_wc(12) + R_imu_ref(36) = 132 B + edges(n*14) */
 #define STEREO_MSH3_HEAD  132u
 /* CAM2 body: 2 eyes * (fx, fy, cx, cy, R[9], t[3]) = 32 floats = 128 bytes */
 #define STEREO_CAM2_BODY  128u
@@ -51,7 +54,11 @@
 typedef struct __attribute__((packed)) {
     int16_t ax_mm, ay_mm, az_mm;
     int16_t bx_mm, by_mm, bz_mm;
-    uint8_t col; /* 0 = Quest cyan (>=2 angles), 1 = warm amber (1 angle) */
+    uint8_t col; /* 0 = Quest Cyan (Y=215, U=220, V=40)  — well-scanned (>=2 angles)
+                  * 1 = Warm Amber (Y=195, U=45, V=195)  — single angle / uncertain
+                  * 2 = Bright Magenta (Y=165, U=210, V=225) — "You Are Here" minimap arrow
+                  * 3 = Bright Lime Green (Y=210, U=50, V=55) — locked center crosshair
+                  * 4 = Crisp White (Y=240, U=128, V=128) — UI accents */
     uint8_t pad;
 } stereo_edge3d_t;
 
@@ -81,6 +88,7 @@ typedef struct {
     struct {
         uint16_t n_edges;
         uint8_t  hud_pct;
+        uint8_t  minimap_corner; /* 0=off, 1=tl, 2=tr, 3=bl, 4=br */
         char     hud_text[60];
         float    fx, fy, cx, cy, baseline_m;
         float    t_wc[3];
