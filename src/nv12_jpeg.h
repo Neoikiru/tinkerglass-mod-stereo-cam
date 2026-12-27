@@ -611,14 +611,14 @@ static inline size_t nv12_encode_jpeg(
                         row = base;
                         for (int r = 0; r < 8; r++) {
                             int32_t *dst = blk + r * 8;
-                            dst[0] = ((int32_t)row[0] - 128) << 2;
-                            dst[1] = ((int32_t)row[1] - 128) << 2;
-                            dst[2] = ((int32_t)row[2] - 128) << 2;
-                            dst[3] = ((int32_t)row[3] - 128) << 2;
-                            dst[4] = ((int32_t)row[4] - 128) << 2;
-                            dst[5] = ((int32_t)row[5] - 128) << 2;
-                            dst[6] = ((int32_t)row[6] - 128) << 2;
-                            dst[7] = ((int32_t)row[7] - 128) << 2;
+                            dst[0] = ((int32_t)row[0] - 128) * 4;
+                            dst[1] = ((int32_t)row[1] - 128) * 4;
+                            dst[2] = ((int32_t)row[2] - 128) * 4;
+                            dst[3] = ((int32_t)row[3] - 128) * 4;
+                            dst[4] = ((int32_t)row[4] - 128) * 4;
+                            dst[5] = ((int32_t)row[5] - 128) * 4;
+                            dst[6] = ((int32_t)row[6] - 128) * 4;
+                            dst[7] = ((int32_t)row[7] - 128) * 4;
                             row += w;
                         }
                         nv12_jpeg_dct_quant_encode(&bw, blk, enc->idtbl_y, enc->dc_y, enc->ac_y, &prev_y);
@@ -646,8 +646,8 @@ static inline size_t nv12_encode_jpeg(
                         int32_t *dcb = blk + r * 8;
                         int32_t *dcr = blk_cr + r * 8;
                         for (int c = 0; c < 8; c++) {
-                            dcb[c] = ((int32_t)uvrow[c * 2]     - 128) << 2;
-                            dcr[c] = ((int32_t)uvrow[c * 2 + 1] - 128) << 2;
+                            dcb[c] = ((int32_t)uvrow[c * 2]     - 128) * 4;
+                            dcr[c] = ((int32_t)uvrow[c * 2 + 1] - 128) * 4;
                         }
                         uvrow += w;
                     }
@@ -667,7 +667,7 @@ static inline size_t nv12_encode_jpeg(
                         for (int c = 0; c < 8; c++) {
                             uint32_t xx = mx + ox[b] + (uint32_t)c;
                             if (xx >= w) xx = w - 1;
-                            dst[c] = ((int32_t)row[xx] - 128) << 2;
+                            dst[c] = ((int32_t)row[xx] - 128) * 4;
                         }
                     }
                     nv12_jpeg_dct_quant_encode(&bw, blk, enc->idtbl_y, enc->dc_y, enc->ac_y, &prev_y);
@@ -683,8 +683,8 @@ static inline size_t nv12_encode_jpeg(
                     for (int c = 0; c < 8; c++) {
                         uint32_t xx = umx + (uint32_t)c;
                         if (xx >= uv_w) xx = uv_w - 1;
-                        dcb[c] = ((int32_t)uvrow[xx * 2]     - 128) << 2;
-                        dcr[c] = ((int32_t)uvrow[xx * 2 + 1] - 128) << 2;
+                        dcb[c] = ((int32_t)uvrow[xx * 2]     - 128) * 4;
+                        dcr[c] = ((int32_t)uvrow[xx * 2 + 1] - 128) * 4;
                     }
                 }
                 nv12_jpeg_dct_quant_encode(&bw, blk,    enc->idtbl_c, enc->dc_c, enc->ac_c, &prev_cb);
