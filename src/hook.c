@@ -35,6 +35,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "fast_math.h"
 #include "stereo_wire.h"
 #include "tg.h"
 
@@ -220,17 +221,6 @@ static void nv12_line(uint8_t *va, uint32_t st, uint32_t uvs, uint32_t uvo,
         if (e2 <= dx) { err += dx; y0 += sy; }
     }
 }
-
-/* Self-contained libm-free math helpers (no libm dependency in preload .so) */
-static float fast_sinf(float x) {
-    const float PI = 3.14159265f, TWO_PI = 6.28318531f;
-    while (x >  PI) x -= TWO_PI;
-    while (x < -PI) x += TWO_PI;
-    float y = (1.27323954f * x) - (0.405284735f * x * (x < 0.0f ? -x : x));
-    return 0.225f * (y * (y < 0.0f ? -y : y) - y) + y;
-}
-static float fast_cosf(float x) { return fast_sinf(x + 1.57079633f); }
-static int fast_roundi(float x) { return (int)(x + (x >= 0.0f ? 0.5f : -0.5f)); }
 
 /* Clipped Bresenham line drawer on NV12 strictly inside [cx0, cx1) x [cy0, cy1) */
 static void nv12_line_clip(uint8_t *va, uint32_t st, uint32_t uvs, uint32_t uvo,
