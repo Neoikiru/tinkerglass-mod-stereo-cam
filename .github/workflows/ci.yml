@@ -8,6 +8,13 @@ on:
 permissions:
   contents: read
 jobs:
+  test:
+    if: github.ref_type != 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run host ASan/UBSan test suite
+        run: bash test/run.sh
   build:
     if: github.ref_type != 'tag'
     uses: tinkerglass-org/tinkerglass/.github/workflows/mod-build.yaml@57ef715e70c4164219f8d8586d0cfdfe9a431e14
